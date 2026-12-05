@@ -446,18 +446,24 @@ def evaluate(
     service_limits = {
         service.id: tier.limit_for(service.id) for service in profile.services
     }
+    # Manual offsets arrive from number entities as floats; benefits are whole
+    # won, so they are rounded once here and stay integers everywhere else.
     manual_used = {
-        service_id: max(0.0, float(amount))
+        service_id: float(round(max(0.0, float(amount))))
         for service_id, amount in (manual_usage or {}).items()
     }
     benefit_offsets = {
-        service_id: float(amount)
+        service_id: float(round(float(amount)))
         for service_id, amount in (manual_benefit or {}).items()
     }
     # A manual offset is usage that happened before the integration saw the
     # transaction, so it consumes the limit before the parsed transactions.
+    # A positive benefit correction is reserved the same way, so the remaining
+    # limit available to the parsed transactions is the real one. A negative
+    # correction only lowers the reported usage after they are evaluated.
     service_used = {
         service_id: manual_used.get(service_id, 0.0)
+        + max(0.0, benefit_offsets.get(service_id, 0.0))
         for service_id in service_limits
     }
     area_states: dict[tuple[str, str], AreaState] = {}
@@ -475,7 +481,9 @@ def evaluate(
     daily_counts: dict[tuple[str, str], int] = {}
     monthly_counts: dict[tuple[str, str], int] = {}
     plan_day_used: set[str] = set()
-    month_benefit = 0.0
+    # Benefit corrections are real consumption of the monthly cap, so the
+    # per-transaction cap check starts from them.
+    month_benefit = max(0.0, sum(benefit_offsets.values()))
     discounts: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     last_transaction: dict[str, Any] | None = None
@@ -639,12 +647,41 @@ def evaluate(
             }
         )
 
-    services: dict[str, ServiceState] = {}
-    benefit_adjustment = 0.0
+    detected_by_service: dict[str, float] = {}
+    adjusted_by_service: dict[str, float] = {}
     for service in profile.services:
         limit = service_limits.get(service.id, 0.0)
-        used = service_used.get(service.id, 0.0)
+        detected = sum(
+            area_states[(service.id, area.id)].discount for area in service.areas
+        )
+        adjusted = max(0.0, detected + benefit_offsets.get(service.id, 0.0))
+        if limit > 0:
+            adjusted = min(adjusted, limit)
+        detected_by_service[service.id] = detected
+        adjusted_by_service[service.id] = adjusted
+
+    month_benefit = max(0.0, sum(adjusted_by_service.values()))
+    month_remaining: float | None = None
+    if tier.monthly_cap > 0:
+        month_benefit = min(month_benefit, tier.monthly_cap)
+        month_remaining = max(0.0, tier.monthly_cap - month_benefit)
+
+    services: dict[str, ServiceState] = {}
+    for service in profile.services:
+        limit = service_limits.get(service.id, 0.0)
+        manual_used_value = manual_used.get(service.id, 0.0)
+        offset = benefit_offsets.get(service.id, 0.0)
+        # The correction is the difference from the detected discount, so the
+        # actual usage is detected + offset. It never drops below zero or above
+        # the service limit.
+        used = max(0.0, manual_used_value + detected_by_service[service.id] + offset)
+        if limit > 0:
+            used = min(used, limit)
         remaining = max(0.0, limit - used)
+        if month_remaining is not None:
+            # The integrated monthly cap also limits what one service can still
+            # pay out, not only the sum of this month's discounts.
+            remaining = min(remaining, month_remaining)
         service_state = ServiceState(
             id=service.id,
             name=service.name,
@@ -652,8 +689,8 @@ def evaluate(
             used=used,
             remaining=remaining,
             spendable=0.0,
-            manual_used=manual_used.get(service.id, 0.0),
-            manual_discount=benefit_offsets.get(service.id, 0.0),
+            manual_used=manual_used_value,
+            manual_discount=offset,
         )
 
         best_rate = max((area.rate for area in service.areas), default=0.0)
@@ -679,14 +716,7 @@ def evaluate(
             )
             service_state.areas[area.id] = state
 
-        detected = sum(area.discount for area in service_state.areas.values())
-        adjusted = max(0.0, detected + service_state.manual_discount)
-        benefit_adjustment += adjusted - detected
         services[service.id] = service_state
-
-    month_benefit = max(0.0, month_benefit + benefit_adjustment)
-    if tier.monthly_cap > 0:
-        month_benefit = min(month_benefit, tier.monthly_cap)
 
     return CardState(
         month_key=period.key,
@@ -738,6 +768,7 @@ def quote(
     )
 
     matched = None
+    local = None
     if candidate.occurred_at is not None:
         local = candidate.occurred_at.astimezone(profile.timezone or now.tzinfo)
         matched = _match_area(profile, candidate, local)
@@ -760,6 +791,37 @@ def quote(
     after_area = after_service.areas.get(area.id) if after_service else None
     before_area = before_service.areas.get(area.id) if before_service else None
 
+    # Plan Day doubles the rate only for the first Time/Daily Plan transaction
+    # of the first day, so the quota already used in this period decides
+    # whether this purchase still gets the doubled rate.
+    plan_day_used = any(
+        item.get("plan_day") and item.get("service") == service.id
+        for item in baseline.discounts
+    )
+    plan_day = bool(
+        profile.plan_day
+        and local is not None
+        and local.day == 1
+        and service.id in PLAN_DAY_SERVICES
+        and not plan_day_used
+    )
+    delta_entry = next(
+        (
+            item
+            for item in after.discounts
+            if item.get("transaction_id") == candidate.id
+            and item.get("service") == service.id
+        ),
+        None,
+    )
+    # The candidate's own discount entry is the ground truth when it was
+    # applied; otherwise show the rate the purchase would get.
+    rate = (
+        float(delta_entry["rate"])
+        if delta_entry is not None
+        else area.rate * (2 if plan_day else 1)
+    )
+
     result.update(
         {
             "eligible": delta > 0,
@@ -767,7 +829,8 @@ def quote(
             "service_name": service.name,
             "area": area.id,
             "area_name": area.name,
-            "rate": area.rate * (2 if profile.plan_day and candidate.occurred_at.day == 1 else 1),
+            "rate": rate,
+            "plan_day": plan_day and rate == area.rate * 2,
             "per_txn_cap": area.per_txn_cap,
             "remaining": after_service.remaining if after_service else 0.0,
             "spendable": after_area.spendable if after_area else 0.0,

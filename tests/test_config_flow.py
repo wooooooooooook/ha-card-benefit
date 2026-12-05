@@ -318,12 +318,14 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
 
     usage = _state(hass, entry, "number", "usage_time_plan")
     assert float(usage.state) == 3_000
-    # The spend limit is unchanged; the correction applies to the benefit
-    # limit, so the month benefit grows by the entered 3,000.
-    remaining = _state(hass, entry, "sensor", "time_plan_remaining")
-    assert float(remaining.state) == 10_000
+    # The correction is benefit-limit consumption, so the month benefit grows
+    # by the entered 3,000 and the remaining benefit limit shrinks by it.
     benefit = _state(hass, entry, "sensor", "month_benefit")
     assert float(benefit.state) == 3_870
+    remaining = _state(hass, entry, "sensor", "time_plan_remaining")
+    assert float(remaining.state) == 7_000
+    assert remaining.attributes["used"] == 3_000
+    assert remaining.attributes["spendable"] == 70_000
 
 
 async def test_panel_rules_edit(hass: HomeAssistant, hass_ws_client):
@@ -599,6 +601,144 @@ async def test_overview_benefit_limit_is_consumed_by_benefit(
     living = daily["areas"]["living"]
     assert living["discount"] == 435
     assert living["used_spend"] == 8_700
+
+
+async def test_manual_benefit_number_reduces_the_remaining_limit(
+    hass: HomeAssistant, hass_ws_client
+):
+    """Entering the real benefit usage lowers the remaining service limit."""
+    entry = await _create_entry(hass)
+    advanced = presets.advanced_defaults()
+    advanced["tiers"] = json.loads(json.dumps(presets.TIERS))
+    advanced["tiers"][2]["limits"]["daily_plan"] = 15_000
+    await _add_card(hass, entry, slug="shinhan_0330", advanced=advanced)
+    await hass.services.async_call(
+        DOMAIN,
+        "adjust_spend",
+        {"card": "shinhan_0330", "amount": 900_000, "month": "2026-11"},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        DOMAIN,
+        "parse_message",
+        {
+            "card": "shinhan_0330",
+            "message": SAMPLE_SHINHAN,
+            "posted_at": "2026-12-05T09:00:00+09:00",
+        },
+        blocking=True,
+        return_response=True,
+    )
+    await hass.async_block_till_done()
+
+    daily_number = _state(hass, entry, "number", "usage_daily_plan")
+    await hass.services.async_call(
+        "number",
+        "set_value",
+        {"entity_id": daily_number.entity_id, "value": 1_615},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    client = await hass_ws_client(hass)
+    await client.send_json({"id": 1, "type": "card_benefit/overview"})
+    response = await client.receive_json()
+
+    daily = response["result"]["cards"][0]["services"]["daily_plan"]
+    assert daily["detected_discount"] == 435
+    assert daily["manual_discount"] == 1_180
+    assert daily["used"] == 1_615
+    assert daily["remaining"] == 13_385
+    assert daily["areas"]["living"]["spendable"] == 13_385 / 0.05
+
+    remaining = _state(hass, entry, "sensor", "daily_plan_remaining")
+    assert float(remaining.state) == 13_385
+    assert remaining.attributes["spendable"] == 133_850
+
+
+async def test_relearned_category_replaces_the_old_mapping(
+    hass: HomeAssistant, hass_ws_client
+):
+    """Moving a merchant to another category drops the earlier mapping."""
+    entry = await _create_entry(hass)
+    await _add_card(hass, entry, slug="shinhan_0330")
+    await hass.services.async_call(
+        DOMAIN,
+        "parse_message",
+        {
+            "card": "shinhan_0330",
+            "message": SAMPLE_SHINHAN,
+            "posted_at": "2026-12-05T09:00:00+09:00",
+        },
+        blocking=True,
+        return_response=True,
+    )
+    await hass.async_block_till_done()
+
+    client = await hass_ws_client(hass)
+    await client.send_json(
+        {"id": 1, "type": "card_benefit/transactions", "card": "shinhan_0330"}
+    )
+    listing = await client.receive_json()
+    transaction = listing["result"]["transactions"][0]
+
+    for index, category in ((2, "cafe"), (3, "restaurant")):
+        await client.send_json(
+            {
+                "id": index,
+                "type": "card_benefit/update_transaction",
+                "card": "shinhan_0330",
+                "transaction_id": transaction["id"],
+                "categories": [category],
+            }
+        )
+        updated = await client.receive_json()
+        assert updated["success"] is True
+
+    await client.send_json(
+        {"id": 4, "type": "card_benefit/rules", "card": "shinhan_0330"}
+    )
+    rules = await client.receive_json()
+    overrides = rules["result"]["rules"]["category_overrides"]
+    assert overrides == {"restaurant": ["서울아동병원"]}
+
+    response = await hass.services.async_call(
+        DOMAIN,
+        "parse_message",
+        {
+            "card": "shinhan_0330",
+            "message": (
+                "신한카드(0330)승인 김*욱 5,000원(일시불) "
+                "12/06 10:00 서울아동병원 누적598,854원"
+            ),
+            "posted_at": "2026-12-06T09:00:00+09:00",
+            "save": False,
+        },
+        blocking=True,
+        return_response=True,
+    )
+    assert "restaurant" in response["categories"]
+    assert "cafe" not in response["categories"]
+
+
+async def test_adjust_spend_does_not_duplicate_the_same_correction(
+    hass: HomeAssistant
+):
+    """Repeating the same spent correction keeps a single ledger row."""
+    entry = await _create_entry(hass)
+    await _add_card(hass, entry, slug="shinhan_0330")
+
+    for _ in range(2):
+        await hass.services.async_call(
+            DOMAIN,
+            "adjust_spend",
+            {"card": "shinhan_0330", "amount": 900_000, "month": "2026-11"},
+            blocking=True,
+        )
+    await hass.async_block_till_done()
+
+    previous = _state(hass, entry, "sensor", "previous_month_spend")
+    assert float(previous.state) == 900_000
 
 
 async def test_invalid_slug_and_duplicate(hass: HomeAssistant):

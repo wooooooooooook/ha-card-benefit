@@ -120,3 +120,29 @@ async def test_remove_entry(hass: HomeAssistant):
     reloaded = CardBenefitStore(hass, "removable")
     await reloaded.async_load()
     assert reloaded.transactions("shinhan_0330") == []
+
+
+def test_learned_category_replaces_and_can_be_forgotten(hass: HomeAssistant):
+    """A merchant is mapped to one category and can be forgotten again."""
+    store = CardBenefitStore(hass, "learned")
+
+    store.learn_category("shinhan_0330", "cafe", "주식회사 카")
+    store.learn_category("shinhan_0330", "cafe", "  주식회사 카  ")
+    assert store.category_overrides("shinhan_0330") == {"cafe": ["주식회사 카"]}
+
+    store.learn_category("shinhan_0330", "restaurant", "주식회사 카")
+    assert store.category_overrides("shinhan_0330") == {
+        "restaurant": ["주식회사 카"]
+    }
+
+    store.learn_category("shinhan_0330", "cafe", "스타벅스")
+    assert store.category_overrides("shinhan_0330") == {
+        "restaurant": ["주식회사 카"],
+        "cafe": ["스타벅스"],
+    }
+
+    store.forget_category("shinhan_0330", "주식회사 카")
+    assert store.category_overrides("shinhan_0330") == {"cafe": ["스타벅스"]}
+
+    store.forget_category("shinhan_0330", "스타벅스")
+    assert store.category_overrides("shinhan_0330") == {}
