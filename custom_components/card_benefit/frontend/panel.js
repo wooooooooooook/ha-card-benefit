@@ -62,6 +62,8 @@ class CardBenefitPanel extends HTMLElement {
     this._tab = "transactions";
     this._rules = null;
     this._serviceDefs = [];
+    this._templates = [];
+    this._cardSettings = {};
     this._rulesStatus = "";
   }
 
@@ -392,6 +394,8 @@ class CardBenefitPanel extends HTMLElement {
       });
       this._rules = data.rules || null;
       this._serviceDefs = data.services || [];
+      this._templates = data.templates || [];
+      this._cardSettings = data.card || {};
       this._rulesStatus = "";
       this._renderRules();
     } catch (err) {
@@ -419,6 +423,45 @@ class CardBenefitPanel extends HTMLElement {
         ...tiers.flatMap((tier) => Object.keys(tier.limits || {})),
       ])
     );
+
+    const settings = this._cardSettings || {};
+    const templateOptions = Array.from(
+      new Map(
+        [
+          ...this._templates,
+          {
+            id: settings.template_id || "shinhan",
+            name: settings.template_id || "shinhan",
+          },
+        ].map((template) => [template.id, template])
+      ).values()
+    );
+    const templateSelect = templateOptions
+      .map(
+        (template) =>
+          `<option value="${escapeHtml(template.id)}"${
+            template.id === settings.template_id ? " selected" : ""
+          }>${escapeHtml(template.name)} (${escapeHtml(template.id)})</option>`
+      )
+      .join("");
+    const settingsSection = `<details class="section" open>
+      <summary>카드 인식·정규식</summary>
+      <div class="section-body">
+        <div class="grid">
+          <label>템플릿<select data-kind="settings" data-field="template_id">${templateSelect}</select></label>
+          <label class="wide">정규식 (비우면 선택한 템플릿 사용)<textarea rows="4" data-kind="settings" data-field="template">${escapeHtml(
+            settings.template || ""
+          )}</textarea></label>
+          <label class="wide">탐지 문구 (쉼표 구분)<input type="text" value="${escapeHtml(
+            (settings.detect_keywords || []).join(", ")
+          )}" data-kind="settings" data-field="detect_keywords"></label>
+          <label class="wide">제외 문구 (쉼표 구분)<input type="text" value="${escapeHtml(
+            (settings.exclude_keywords || []).join(", ")
+          )}" data-kind="settings" data-field="exclude_keywords"></label>
+        </div>
+        <p class="hint">사용자 정규식에는 <code>(?P&lt;amount&gt;...)</code>와 <code>(?P&lt;merchant&gt;...)</code> 이름 그룹이 꼭 필요합니다. JSON의 백슬래시는 이 입력란에 그대로 넣으세요.</p>
+      </div>
+    </details>`;
 
     const tierRows = tiers
       .map((tier, i) => {
@@ -628,6 +671,7 @@ class CardBenefitPanel extends HTMLElement {
 
     const body = rules
       ? `
+        ${settingsSection}
         <details class="section" open>
           <summary>전월 실적 구간</summary>
           <div class="section-body">
@@ -673,7 +717,7 @@ class CardBenefitPanel extends HTMLElement {
         .wrap { max-width: 1180px; margin: 0 auto; padding: 24px 16px 64px; }
         h1 { font-size: 24px; font-weight: 500; margin: 0 0 16px; }
         .toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 8px; }
-        select, button, input {
+        select, button, input, textarea {
           font: inherit; color: var(--primary-text-color);
           background: var(--card-background-color);
           border: 1px solid var(--divider-color);
@@ -710,6 +754,7 @@ class CardBenefitPanel extends HTMLElement {
         .checks > span { min-width: 70px; color: var(--secondary-text-color); font-size: 13px; }
         label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--primary-text-color); }
         label.check input { padding: 0; }
+        textarea { width: 100%; box-sizing: border-box; font-family: monospace; resize: vertical; }
         .empty { padding: 24px; color: var(--secondary-text-color); }
         .empty.small { padding: 12px 0; }
         .actions { display: flex; gap: 8px; margin-top: 24px; }
@@ -1021,6 +1066,26 @@ class CardBenefitPanel extends HTMLElement {
     this._renderRules();
   }
 
+  _collectSettings() {
+    const field = (name) => {
+      const element = this.shadowRoot.querySelector(
+        `[data-kind="settings"][data-field="${name}"]`
+      );
+      return element ? element.value : "";
+    };
+    const keywords = (value) =>
+      String(value ?? "")
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean);
+    return {
+      template_id: String(field("template_id")).trim(),
+      template: String(field("template")),
+      detect_keywords: keywords(field("detect_keywords")),
+      exclude_keywords: keywords(field("exclude_keywords")),
+    };
+  }
+
   async _saveRules() {
     const rules = this._collectRules();
     if (!rules) return;
@@ -1031,6 +1096,7 @@ class CardBenefitPanel extends HTMLElement {
         type: "card_benefit/update_rules",
         card: this._card,
         rules,
+        settings: this._collectSettings(),
       });
       const data = await this._ws({
         type: "card_benefit/rules",
@@ -1038,6 +1104,8 @@ class CardBenefitPanel extends HTMLElement {
       });
       this._rules = data.rules || null;
       this._serviceDefs = data.services || [];
+      this._templates = data.templates || [];
+      this._cardSettings = data.card || {};
       this._rulesStatus = "저장했습니다. 새 규칙으로 다시 계산됩니다.";
       this._renderRules();
     } catch (err) {

@@ -29,11 +29,15 @@ from homeassistant.util import dt as dt_util
 
 from . import builder, categories, engine, parser, periods
 from .const import (
+    CONF_DETECT_KEYWORDS,
     CONF_DETAILED_SENSORS,
+    CONF_EXCLUDE_KEYWORDS,
     CONF_KEEP_DAYS,
     CONF_MAX_TRANSACTIONS,
     CONF_PACKAGE_ALLOWLIST,
     CONF_SOURCE_ENTITY,
+    CONF_TEMPLATE,
+    CONF_TEMPLATE_ID,
     DEFAULT_KEEP_DAYS,
     DEFAULT_MAX_TRANSACTIONS,
     DOMAIN,
@@ -127,6 +131,20 @@ def _parse_month(value: str | None) -> date | None:
         return date(int(year), int(month), 1)
     except (TypeError, ValueError):
         return None
+
+
+def _keywords(value: Any) -> list[str]:
+    """Normalize a comma separated string or a list of keywords."""
+    if not value:
+        return []
+    if isinstance(value, str):
+        items = value.replace(";", ",").split(",")
+    else:
+        try:
+            items = list(value)
+        except TypeError:
+            return []
+    return [str(item).strip() for item in items if str(item).strip()]
 
 
 class CardBenefitRuntime:
@@ -256,7 +274,10 @@ class CardBenefitRuntime:
         return self.entry.subentries.get(subentry_id)
 
     async def async_set_rules(
-        self, slug: str, rules: dict[str, Any]
+        self,
+        slug: str,
+        rules: dict[str, Any],
+        settings: dict[str, Any] | None = None,
     ) -> bool:
         """Replace the advanced rules of a card and reload the entry."""
         subentry = self.subentry(slug)
@@ -265,6 +286,45 @@ class CardBenefitRuntime:
 
         data = dict(subentry.data)
         data.update(presets.merge_advanced(rules))
+
+        if settings is not None:
+            template_id = str(
+                settings.get(
+                    CONF_TEMPLATE_ID,
+                    data.get(CONF_TEMPLATE_ID, presets.TEMPLATE_SHINHAN),
+                )
+                or presets.TEMPLATE_SHINHAN
+            ).strip()
+            if template_id not in presets.TEMPLATES:
+                raise HomeAssistantError(f"Unknown template: {template_id}")
+
+            template = str(
+                settings.get(CONF_TEMPLATE, data.get(CONF_TEMPLATE, "")) or ""
+            ).strip()
+            if template:
+                validation = parser.validate_template(template)
+                if not validation["valid"]:
+                    raise HomeAssistantError(
+                        f"Invalid template: {validation['error']}"
+                    )
+
+            detect = _keywords(
+                settings.get(
+                    CONF_DETECT_KEYWORDS, data.get(CONF_DETECT_KEYWORDS)
+                )
+            )
+            if not detect:
+                detect = presets.detect_keywords(str(data.get("brand") or ""))
+
+            data[CONF_TEMPLATE_ID] = template_id
+            data[CONF_TEMPLATE] = template
+            data[CONF_DETECT_KEYWORDS] = detect
+            data[CONF_EXCLUDE_KEYWORDS] = _keywords(
+                settings.get(
+                    CONF_EXCLUDE_KEYWORDS, data.get(CONF_EXCLUDE_KEYWORDS)
+                )
+            )
+
         try:
             # Build first so invalid tiers, services or areas are rejected
             # before Home Assistant stores and reloads the card.
@@ -832,6 +892,22 @@ async def _ws_rules(hass: HomeAssistant, connection, msg: dict[str, Any]) -> Non
         msg["id"],
         {
             "rules": presets.advanced_from_data(dict(subentry.data)),
+            "card": {
+                "template_id": subentry.data.get(
+                    CONF_TEMPLATE_ID, presets.TEMPLATE_SHINHAN
+                ),
+                "template": subentry.data.get(CONF_TEMPLATE) or "",
+                "detect_keywords": list(
+                    subentry.data.get(CONF_DETECT_KEYWORDS) or []
+                ),
+                "exclude_keywords": list(
+                    subentry.data.get(CONF_EXCLUDE_KEYWORDS) or []
+                ),
+            },
+            "templates": [
+                {"id": key, "name": value.get("name", key)}
+                for key, value in presets.TEMPLATES.items()
+            ],
             "services": [
                 {
                     "id": service.id,
@@ -852,6 +928,7 @@ async def _ws_rules(hass: HomeAssistant, connection, msg: dict[str, Any]) -> Non
         vol.Required("type"): "card_benefit/update_rules",
         vol.Required("card"): cv.string,
         vol.Required("rules"): dict,
+        vol.Optional("settings"): dict,
     }
 )
 @websocket_api.async_response
@@ -866,7 +943,9 @@ async def _ws_update_rules(
         return
 
     try:
-        updated = await runtime.async_set_rules(msg["card"], msg["rules"])
+        updated = await runtime.async_set_rules(
+            msg["card"], msg["rules"], msg.get("settings")
+        )
     except HomeAssistantError as err:
         connection.send_error(msg["id"], "invalid_rules", str(err))
         return

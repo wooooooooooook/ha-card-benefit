@@ -275,11 +275,18 @@ async def test_panel_rules_edit(hass: HomeAssistant, hass_ws_client):
     result = await client.receive_json()
     assert result["success"] is True
     rules = result["result"]["rules"]
+    settings = result["result"]["card"]
     assert rules["tiers"]
     assert any(
         service["id"] == "time_plan"
         for service in result["result"]["services"]
     )
+
+    template = r"^테스트 (?P<amount>[\d,]+)원 (?P<merchant>.+)$"
+    settings["template_id"] = "generic"
+    settings["template"] = template
+    settings["detect_keywords"] = ["테스트"]
+    settings["exclude_keywords"] = ["http", "https"]
 
     tier = next(item for item in rules["tiers"] if item["min_spend"] == 800_000)
     tier.setdefault("limits", {})["time_plan"] = 12_000
@@ -289,6 +296,7 @@ async def test_panel_rules_edit(hass: HomeAssistant, hass_ws_client):
             "type": "card_benefit/update_rules",
             "card": "shinhan_0330",
             "rules": rules,
+            "settings": settings,
         }
     )
     updated = await client.receive_json()
@@ -306,6 +314,17 @@ async def test_panel_rules_edit(hass: HomeAssistant, hass_ws_client):
         item for item in card.data["tiers"] if item["min_spend"] == 800_000
     )
     assert saved["limits"]["time_plan"] == 12_000
+    assert card.data["template_id"] == "generic"
+    assert card.data["template"] == template
+    assert card.data["detect_keywords"] == ["테스트"]
+    assert card.data["exclude_keywords"] == ["http", "https"]
+
+    await client.send_json(
+        {"id": 3, "type": "card_benefit/rules", "card": "shinhan_0330"}
+    )
+    again = await client.receive_json()
+    assert again["success"] is True
+    assert again["result"]["card"]["template"] == template
 
 
 async def test_websocket_transaction_edit(hass: HomeAssistant, hass_ws_client):
