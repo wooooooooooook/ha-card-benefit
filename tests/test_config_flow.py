@@ -393,6 +393,52 @@ async def test_websocket_transaction_edit(hass: HomeAssistant, hass_ws_client):
     assert transaction["categories"] == ["cafe"]
 
 
+async def test_websocket_overview(hass: HomeAssistant, hass_ws_client):
+    """The panel overview returns the evaluated card and service status."""
+    entry = await _create_entry(hass)
+    await _add_card(hass, entry, slug="shinhan_0330")
+    await hass.services.async_call(
+        DOMAIN,
+        "adjust_spend",
+        {"card": "shinhan_0330", "amount": 900_000, "month": "2026-11"},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    await hass.services.async_call(
+        DOMAIN,
+        "parse_message",
+        {
+            "card": "shinhan_0330",
+            "message": SAMPLE_SHINHAN,
+            "posted_at": "2026-12-05T09:00:00+09:00",
+        },
+        blocking=True,
+        return_response=True,
+    )
+    await hass.async_block_till_done()
+
+    client = await hass_ws_client(hass)
+    await client.send_json({"id": 1, "type": "card_benefit/overview"})
+    response = await client.receive_json()
+
+    assert response["success"] is True
+    card = response["result"]["cards"][0]
+    assert card["slug"] == "shinhan_0330"
+    assert card["month_benefit"] == 435
+    assert card["month_benefit_limit"] == 50_000
+    assert card["month_benefit_remaining"] == 49_565
+    assert card["discount_count"] == 1
+    assert card["ledger_count"] == 2
+    assert card["unparsed"] == 0
+    assert card["previous_month_spend"] == 900_000
+    daily = card["services"]["daily_plan"]
+    assert daily["used"] == 8_700
+    assert daily["manual_used"] == 0
+    assert daily["detected_used"] == 8_700
+    assert daily["areas"]["living"]["discount"] == 435
+    assert card["last_transaction"]["merchant"] == "서울아동병원"
+
+
 async def test_invalid_slug_and_duplicate(hass: HomeAssistant):
     """Slug validation and duplicates are reported as form errors."""
     entry = await _create_entry(hass)

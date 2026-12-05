@@ -784,6 +784,7 @@ def _async_setup_websocket(hass: HomeAssistant) -> None:
         return
     data["websocket"] = True
     websocket_api.async_register_command(hass, _ws_cards)
+    websocket_api.async_register_command(hass, _ws_overview)
     websocket_api.async_register_command(hass, _ws_transactions)
     websocket_api.async_register_command(hass, _ws_update_transaction)
     websocket_api.async_register_command(hass, _ws_rules)
@@ -829,6 +830,38 @@ async def _ws_cards(hass: HomeAssistant, connection, msg: dict[str, Any]) -> Non
             "flags": sorted(FLAG_TAGS),
         },
     )
+
+
+@websocket_api.websocket_command({vol.Required("type"): "card_benefit/overview"})
+@websocket_api.async_response
+async def _ws_overview(
+    hass: HomeAssistant, connection, msg: dict[str, Any]
+) -> None:
+    """Return the evaluated status of every configured card."""
+    cards: list[dict[str, Any]] = []
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        runtime = getattr(entry, "runtime_data", None)
+        if runtime is None:
+            continue
+        for slug, profile in runtime.profiles.items():
+            state = runtime.state(slug)
+            if state is None:
+                continue
+            data = state.as_dict()
+            data.update(
+                {
+                    "slug": slug,
+                    "name": profile.name,
+                    "brand": profile.brand,
+                    "ledger_count": len(runtime.ledger(slug)),
+                    "unparsed": runtime.unparsed.get(slug, 0),
+                }
+            )
+            error = runtime.last_errors.get(slug)
+            if error:
+                data["last_error"] = error
+            cards.append(data)
+    connection.send_result(msg["id"], {"cards": cards})
 
 
 @websocket_api.websocket_command(

@@ -118,6 +118,31 @@ class CardState:
             return 0.0
         return round(self.month_benefit * 100 / self.month_benefit_limit, 1)
 
+    def as_dict(self) -> dict[str, Any]:
+        """Return a JSON serialisable snapshot for the panel."""
+        return {
+            "month": self.month_key,
+            "period_start": self.period_start.isoformat(),
+            "period_end": self.period_end.isoformat(),
+            "previous_month_spend": self.previous_month_spend,
+            "previous_month_assumed": self.previous_month_assumed,
+            "tier_min_spend": self.tier_min_spend,
+            "tier_index": self.tier_index,
+            "qualified": self.qualified,
+            "reward": self.reward,
+            "month_benefit": self.month_benefit,
+            "month_benefit_limit": self.month_benefit_limit,
+            "month_benefit_remaining": self.month_benefit_remaining,
+            "benefit_rate": self.benefit_rate,
+            "discount_count": len(self.discounts),
+            "skipped_count": len(self.skipped),
+            "last_transaction": self.last_transaction,
+            "services": {
+                service_id: service.as_dict()
+                for service_id, service in self.services.items()
+            },
+        }
+
 
 def _merchant_ratio(first: str, second: str) -> float:
     """Return how similar two merchant names are."""

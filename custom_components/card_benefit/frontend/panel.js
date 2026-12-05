@@ -60,7 +60,9 @@ class CardBenefitPanel extends HTMLElement {
     this._selected = null;
     this._status = "";
     this._loaded = false;
-    this._tab = "transactions";
+    this._tab = "overview";
+    this._overview = [];
+    this._overviewStatus = "";
     this._rules = null;
     this._serviceDefs = [];
     this._templates = [];
@@ -90,11 +92,36 @@ class CardBenefitPanel extends HTMLElement {
       if (!this._card && this._cards.length) {
         this._card = this._cards[0].slug;
       }
-      await this._loadTransactions();
+      await this._loadOverview();
     } catch (err) {
       this._status = `불러오기 실패: ${err.message || err}`;
       this._render();
     }
+  }
+
+  async _loadOverview() {
+    if (!this._card) {
+      this._overview = [];
+      this._overviewStatus = "카드를 먼저 추가하세요.";
+      this._render();
+      return;
+    }
+    this._overviewStatus = "현황을 불러오는 중...";
+    this._render();
+    try {
+      const data = await this._ws({ type: "card_benefit/overview" });
+      this._overview = data.cards || [];
+      this._overviewStatus = "";
+    } catch (err) {
+      this._overviewStatus = `현황 불러오기 실패: ${err.message || err}`;
+    }
+    this._render();
+  }
+
+  _currentOverview() {
+    return (
+      (this._overview || []).find((card) => card.slug === this._card) || null
+    );
   }
 
   async _loadTransactions() {
@@ -144,8 +171,317 @@ class CardBenefitPanel extends HTMLElement {
     return parts.join(" · ");
   }
 
+  _won(value) {
+    return `${Number(value || 0).toLocaleString("ko-KR")}원`;
+  }
+
+  _percent(value) {
+    return `${Number(value || 0).toLocaleString("ko-KR", {
+      maximumFractionDigits: 1,
+    })}%`;
+  }
+
+  _tabs(active) {
+    const items = [
+      ["overview", "현황"],
+      ["transactions", "거래"],
+      ["rules", "규칙 편집"],
+    ];
+    return `<nav class="tabs">${items
+      .map(
+        ([id, label]) =>
+          `<button data-tab="${id}"${
+            active === id ? ' class="active"' : ""
+          }>${label}</button>`
+      )
+      .join("")}</nav>`;
+  }
+
+  _attachTabs() {
+    this.shadowRoot
+      .querySelectorAll("nav.tabs button[data-tab]")
+      .forEach((button) => {
+        button.addEventListener("click", async () => {
+          const tab = button.dataset.tab;
+          if (tab === this._tab) return;
+          this._tab = tab;
+          this._status = "";
+          this._rulesStatus = "";
+          if (tab === "overview") {
+            await this._loadOverview();
+          } else if (tab === "rules") {
+            await this._loadRules();
+          } else {
+            this._selected = null;
+            await this._loadTransactions();
+          }
+        });
+      });
+  }
+
+  _shortDate(value) {
+    const parts = String(value || "").split("-");
+    return parts.length === 3
+      ? `${Number(parts[1])}.${Number(parts[2])}`
+      : String(value || "");
+  }
+
+  _renderOverviewService(service) {
+    const limit = Number(service.limit || 0);
+    const used = Number(service.used || 0);
+    const remaining = Number(service.remaining || 0);
+    const manual = Number(service.manual_used || 0);
+    const detected = Number(service.detected_used || 0);
+    const rate = limit > 0 ? Math.min(100, Math.max(0, (used * 100) / limit)) : 0;
+    const areas = Object.values(service.areas || {});
+
+    const areaRows = areas
+      .map((area) => {
+        const details = [];
+        if (area.remaining_daily !== null && area.remaining_daily !== undefined) {
+          details.push(`오늘 ${area.remaining_daily}회`);
+        }
+        if (
+          area.remaining_monthly !== null &&
+          area.remaining_monthly !== undefined
+        ) {
+          details.push(`이번 달 ${area.remaining_monthly}회`);
+        }
+        if (Number(area.spendable || 0) > 0) {
+          details.push(`환산 ${this._won(area.spendable)}`);
+        }
+        return `<div class="area-row">
+          <div>
+            <strong>${escapeHtml(area.name || area.area)}</strong>
+            <small>${this._percent(
+              Number(area.rate || 0) * 100
+            )} 적립 · ${this._won(area.discount)} 혜택</small>
+          </div>
+          <div class="area-side">${escapeHtml(details.join(" · ")) || "한도 내 사용 가능"}</div>
+        </div>`;
+      })
+      .join("");
+
+    return `<article class="service-card">
+      <div class="service-head">
+        <div><span class="badge">서비스</span><h3>${escapeHtml(
+          service.name || service.service
+        )}</h3></div>
+        <div class="service-remain"><strong>${this._won(
+          remaining
+        )}</strong><span>남은 한도</span></div>
+      </div>
+      <div class="service-meta">사용 <strong>${this._won(
+        used
+      )}</strong> / 한도 ${this._won(limit)}${
+        manual > 0 ? ` · 수동 보정 ${this._won(manual)}` : ""
+      }</div>
+      <div class="progress small"><span style="width:${rate}%"></span></div>
+      <div class="service-sub">자동 감지 ${this._won(
+        detected
+      )} · 소진 ${this._percent(rate)}</div>
+      <div class="areas">${
+        areaRows || '<div class="empty small">영역이 없습니다.</div>'
+      }</div>
+    </article>`;
+  }
+
+  _renderOverview() {
+    if (!this._hass) return;
+    const card = this._currentOverview();
+    const options = this._cardOptions();
+    const benefit = Number(card?.month_benefit || 0);
+    const limit = Number(card?.month_benefit_limit || 0);
+    const remaining = Number(card?.month_benefit_remaining || 0);
+    const rate = Math.min(100, Math.max(0, Number(card?.benefit_rate || 0)));
+    const transactions = Number(card?.discount_count || 0);
+    const unparsed = Number(card?.unparsed || 0);
+    const previous = Number(card?.previous_month_spend || 0);
+    const tierMin = Number(card?.tier_min_spend || 0);
+    const qualified = Boolean(card?.qualified);
+    const assumed = Boolean(card?.previous_month_assumed);
+    const last = card?.last_transaction;
+    const lastText = last
+      ? `${escapeHtml(last.merchant || "-")} · ${this._won(
+          last.amount
+        )} · ${escapeHtml(formatTime(last.occurred_at))}`
+      : "아직 거래가 없습니다.";
+    const services = Object.values(card?.services || {});
+    const serviceCards = services
+      .map((service) => this._renderOverviewService(service))
+      .join("");
+    const period = card
+      ? `${this._shortDate(card.period_start)} – ${this._shortDate(
+          card.period_end
+        )}`
+      : "";
+
+    this.shadowRoot.innerHTML = `
+      <style>
+        :host {
+          display: block;
+          min-height: 100vh;
+          background: var(--primary-background-color);
+          color: var(--primary-text-color);
+          font-family: var(--paper-font-body1_-_font-family, Roboto, sans-serif);
+        }
+        .wrap { max-width: 1180px; margin: 0 auto; padding: 24px 16px 64px; }
+        h1 { font-size: 24px; font-weight: 500; margin: 0 0 4px; }
+        .page-head { display: flex; flex-wrap: wrap; gap: 16px; justify-content: space-between; align-items: flex-start; margin-bottom: 16px; }
+        .hint { color: var(--secondary-text-color); font-size: 13px; margin: 0; }
+        .toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+        select, button {
+          font: inherit; color: var(--primary-text-color);
+          background: var(--card-background-color);
+          border: 1px solid var(--divider-color);
+          border-radius: 8px; padding: 8px 12px;
+        }
+        button { cursor: pointer; }
+        button.primary { background: var(--primary-color); color: var(--text-primary-color); border-color: var(--primary-color); }
+        .tabs { display: flex; gap: 4px; width: fit-content; margin: 0 0 20px; padding: 4px; background: var(--secondary-background-color); border-radius: 8px; }
+        .tabs button { border: 0; background: transparent; padding: 8px 16px; border-radius: 6px; color: var(--secondary-text-color); }
+        .tabs button.active { background: var(--card-background-color); color: var(--primary-text-color); box-shadow: 0 1px 2px rgb(0 0 0 / 12%); font-weight: 500; }
+        .status { min-height: 20px; color: var(--secondary-text-color); font-size: 13px; margin: 8px 0; }
+        .hero { padding: 24px; border-radius: 16px; background: var(--primary-color); color: var(--text-primary-color); box-shadow: 0 2px 8px rgb(0 0 0 / 16%); }
+        .hero-top { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: flex-start; }
+        .eyebrow { font-size: 13px; opacity: 0.8; margin-bottom: 4px; }
+        .hero-value { font-size: 34px; font-weight: 600; line-height: 1.15; }
+        .hero-value span { font-size: 16px; font-weight: 400; opacity: 0.8; }
+        .hero-rate { font-size: 24px; font-weight: 500; }
+        .hero-foot { display: flex; flex-wrap: wrap; gap: 8px 20px; justify-content: space-between; font-size: 13px; opacity: 0.9; margin-top: 10px; }
+        .hero-foot strong { font-size: 16px; }
+        .progress { height: 8px; margin-top: 18px; border-radius: 999px; overflow: hidden; background: var(--divider-color); }
+        .progress > span { display: block; height: 100%; border-radius: 999px; background: var(--primary-color); }
+        .hero .progress { background: rgb(255 255 255 / 24%); }
+        .hero .progress > span { background: var(--text-primary-color); }
+        .progress.small { height: 6px; margin-top: 10px; }
+        .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin: 16px 0 24px; }
+        .stat { padding: 16px; border-radius: 12px; background: var(--card-background-color); border: 1px solid var(--divider-color); }
+        .stat > span { display: block; color: var(--secondary-text-color); font-size: 12px; }
+        .stat strong { display: block; margin: 6px 0 3px; font-size: 22px; font-weight: 500; }
+        .stat small { display: block; color: var(--secondary-text-color); font-size: 12px; line-height: 1.4; }
+        .section-head { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: baseline; margin: 24px 0 12px; }
+        .section-head h2 { font-size: 18px; font-weight: 500; margin: 0; }
+        .section-head span { color: var(--secondary-text-color); font-size: 12px; }
+        .services-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+        .service-card { padding: 18px; border-radius: 12px; background: var(--card-background-color); border: 1px solid var(--divider-color); border-left: 4px solid var(--primary-color); }
+        .service-head { display: flex; gap: 12px; justify-content: space-between; align-items: flex-start; }
+        .service-head h3 { display: inline; margin: 0 0 0 6px; font-size: 16px; font-weight: 500; }
+        .badge { display: inline-block; padding: 2px 6px; border-radius: 999px; background: var(--secondary-background-color); color: var(--secondary-text-color); font-size: 10px; vertical-align: middle; }
+        .service-remain { text-align: right; white-space: nowrap; }
+        .service-remain strong { display: block; font-size: 21px; font-weight: 500; }
+        .service-remain span { color: var(--secondary-text-color); font-size: 11px; }
+        .service-meta { margin-top: 12px; font-size: 13px; }
+        .service-meta strong { font-weight: 500; }
+        .service-sub { color: var(--secondary-text-color); font-size: 11px; margin-top: 5px; }
+        .areas { margin-top: 12px; border-top: 1px solid var(--divider-color); }
+        .area-row { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; padding: 9px 0; border-bottom: 1px solid var(--divider-color); }
+        .area-row:last-child { border-bottom: 0; }
+        .area-row strong { display: block; font-size: 13px; font-weight: 500; }
+        .area-row small { display: block; color: var(--secondary-text-color); font-size: 11px; margin-top: 2px; }
+        .area-side { color: var(--secondary-text-color); font-size: 12px; text-align: right; }
+        .last-card { margin-top: 20px; padding: 18px; border-radius: 12px; background: var(--card-background-color); border: 1px solid var(--divider-color); }
+        .last-card h2 { font-size: 16px; font-weight: 500; margin: 0 0 6px; }
+        .last-card p { margin: 0; color: var(--secondary-text-color); font-size: 13px; }
+        .empty { padding: 28px; border-radius: 12px; background: var(--card-background-color); color: var(--secondary-text-color); }
+        .empty.small { padding: 8px 0; background: transparent; }
+        @media (max-width: 760px) {
+          .wrap { padding: 16px 10px 48px; }
+          .hero-value { font-size: 28px; }
+          .area-side { text-align: left; }
+        }
+      </style>
+      <div class="wrap">
+        <div class="page-head">
+          <div><h1>카드 혜택 현황</h1><p class="hint">이번 달 혜택과 서비스별 남은 한도를 한눈에 확인합니다.</p></div>
+          <div class="toolbar">
+            <select id="card">${options}</select>
+            <button id="refresh">새로고침</button>
+            <button class="primary" id="rules">규칙 편집</button>
+          </div>
+        </div>
+        ${this._tabs("overview")}
+        <div class="status">${escapeHtml(this._overviewStatus || this._status)}</div>
+        ${
+          !this._cards.length
+            ? '<div class="empty">설정된 카드가 없습니다. 통합에서 카드를 먼저 추가하세요.</div>'
+            : !card
+              ? '<div class="empty">현황을 불러오지 못했습니다. 새로고침을 눌러 주세요.</div>'
+              : `<section class="hero">
+                  <div class="hero-top">
+                    <div><div class="eyebrow">이번 달 받은 혜택</div><div class="hero-value">${this._won(
+                      benefit
+                    )} <span>/ ${this._won(limit)}</span></div></div>
+                    <div class="hero-rate">${this._percent(rate)}</div>
+                  </div>
+                  <div class="progress"><span style="width:${rate}%"></span></div>
+                  <div class="hero-foot"><span>남은 혜택 <strong>${this._won(
+                    remaining
+                  )}</strong></span><span>${period}</span></div>
+                </section>
+                <div class="stats">
+                  <div class="stat"><span>전월 실적</span><strong>${this._won(
+                    previous
+                  )}</strong><small>${
+                    tierMin > 0
+                      ? `${this._won(tierMin)} 구간 · ${
+                          qualified ? "충족" : "미달"
+                        }`
+                      : "실적 구간 없음"
+                  }${assumed ? " · 추정" : ""}</small></div>
+                  <div class="stat"><span>이번 달 혜택 거래</span><strong>${transactions.toLocaleString(
+                    "ko-KR"
+                  )}건</strong><small>${escapeHtml(lastText)}</small></div>
+                  <div class="stat"><span>파싱 실패 알림</span><strong>${unparsed.toLocaleString(
+                    "ko-KR"
+                  )}건</strong><small>${escapeHtml(
+                    card.last_error || "최근 오류 없음"
+                  )}</small></div>
+                </div>
+                <div class="section-head"><h2>서비스별 한도</h2><span>${escapeHtml(
+                  card.brand || ""
+                )} ${escapeHtml(card.name || "")}</span></div>
+                <div class="services-grid">${serviceCards || '<div class="empty">서비스가 없습니다.</div>'}</div>
+                <div class="last-card"><h2>마지막 거래</h2><p>${escapeHtml(
+                  lastText
+                )}</p></div>`
+        }
+      </div>
+    `;
+
+    const cardSelect = this.shadowRoot.getElementById("card");
+    if (cardSelect) {
+      cardSelect.addEventListener("change", async (event) => {
+        this._card = event.target.value;
+        this._status = "";
+        this._selected = null;
+        await this._loadOverview();
+      });
+    }
+    const refresh = this.shadowRoot.getElementById("refresh");
+    if (refresh) {
+      refresh.addEventListener("click", async () => {
+        this._status = "";
+        await this._loadOverview();
+      });
+    }
+    const rules = this.shadowRoot.getElementById("rules");
+    if (rules) {
+      rules.addEventListener("click", async () => {
+        this._tab = "rules";
+        this._rulesStatus = "";
+        await this._loadRules();
+      });
+    }
+    this._attachTabs();
+  }
+
   _render() {
     if (!this._hass) return;
+    if (this._tab === "overview") {
+      this._renderOverview();
+      return;
+    }
     if (this._tab === "rules") {
       this._renderRules();
       return;
@@ -199,6 +535,9 @@ class CardBenefitPanel extends HTMLElement {
         }
         button { cursor: pointer; }
         button.primary { background: var(--primary-color); color: var(--text-primary-color); border-color: var(--primary-color); }
+        .tabs { display: flex; gap: 4px; width: fit-content; margin: 0 0 20px; padding: 4px; background: var(--secondary-background-color); border-radius: 8px; }
+        .tabs button { border: 0; background: transparent; padding: 8px 16px; border-radius: 6px; color: var(--secondary-text-color); }
+        .tabs button.active { background: var(--card-background-color); color: var(--primary-text-color); box-shadow: 0 1px 2px rgb(0 0 0 / 12%); font-weight: 500; }
         .hint { color: var(--secondary-text-color); font-size: 13px; margin: 8px 0 20px; }
         .status { min-height: 20px; color: var(--secondary-text-color); font-size: 13px; margin: 8px 0; }
         table { width: 100%; border-collapse: collapse; background: var(--card-background-color); border-radius: 8px; overflow: hidden; }
@@ -222,10 +561,10 @@ class CardBenefitPanel extends HTMLElement {
       </style>
       <div class="wrap">
         <h1>카드 혜택 거래</h1>
+        ${this._tabs("transactions")}
         <div class="toolbar">
           <select id="card">${options}</select>
           <button id="refresh">새로고침</button>
-          <button id="rules">규칙 편집</button>
         </div>
         <p class="hint">행을 선택해 채널·태그·카테고리를 바꿉니다. 카테고리를 바꾸면 가맹점 자동 분류 대신 이 거래에만 적용됩니다.</p>
         <div class="status">${escapeHtml(this._status)}</div>
@@ -291,6 +630,7 @@ class CardBenefitPanel extends HTMLElement {
         this._render();
       });
     }
+    this._attachTabs();
   }
 
   _renderEditor(tx) {
@@ -741,6 +1081,9 @@ class CardBenefitPanel extends HTMLElement {
         }
         button { cursor: pointer; }
         button.primary { background: var(--primary-color); color: var(--text-primary-color); border-color: var(--primary-color); }
+        .tabs { display: flex; gap: 4px; width: fit-content; margin: 0 0 20px; padding: 4px; background: var(--secondary-background-color); border-radius: 8px; }
+        .tabs button { border: 0; background: transparent; padding: 8px 16px; border-radius: 6px; color: var(--secondary-text-color); }
+        .tabs button.active { background: var(--card-background-color); color: var(--primary-text-color); box-shadow: 0 1px 2px rgb(0 0 0 / 12%); font-weight: 500; }
         button.danger { color: var(--error-color); }
         button.icon { padding: 4px 9px; border-color: transparent; background: transparent; font-size: 18px; }
         .hint { color: var(--secondary-text-color); font-size: 13px; margin: 8px 0 20px; }
@@ -799,10 +1142,10 @@ class CardBenefitPanel extends HTMLElement {
       </style>
       <div class="wrap">
         <h1>카드 혜택 규칙</h1>
+        ${this._tabs("rules")}
         <div class="toolbar">
           <select id="card">${this._cardOptions()}</select>
           <button id="refresh">새로고침</button>
-          <button id="back">거래 보기</button>
           <button class="primary" id="save-rules">규칙 저장</button>
         </div>
         <p class="hint">전월 실적 구간, 서비스별 한도, 카테고리·채널·시간·횟수, 제외 규칙과 카테고리 보정을 폼에서 바로 수정합니다. 저장하면 즉시 다시 계산됩니다.</p>
@@ -873,6 +1216,7 @@ class CardBenefitPanel extends HTMLElement {
         section.scrollIntoView({ behavior: "smooth", block: "start" });
       });
     });
+    this._attachTabs();
   }
 
   _collectRules() {
