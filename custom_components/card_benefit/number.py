@@ -104,9 +104,10 @@ async def async_setup_entry(
 
     grouped: dict[str, list[NumberEntity]] = {}
     for slug, profile in runtime.profiles.items():
-        if runtime.primary_slug(slug) != slug:
+        if not runtime.is_primary(slug):
             # Family cards share the primary card's limits, so one number per
-            # group avoids counting the same usage twice.
+            # group avoids counting the same usage twice.  The primary can be
+            # a card of another hub when the group spans hubs.
             continue
         subentry_id = runtime.subentry_ids.get(slug)
         if subentry_id is None:
