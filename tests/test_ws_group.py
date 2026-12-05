@@ -17,7 +17,7 @@ from custom_components.card_benefit import (
     _ws_transactions,
     engine,
 )
-from custom_components.card_benefit.group import CardLookup
+from custom_components.card_benefit.registry import CardLookup
 from custom_components.card_benefit.models import Transaction
 from tests.fixtures import KST, NOW, make_profile
 
