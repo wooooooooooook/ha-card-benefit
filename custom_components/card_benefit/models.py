@@ -1,0 +1,271 @@
+"""Data models for the card benefit integration."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, tzinfo
+from typing import Any
+
+CHANNEL_OFFLINE = "offline"
+CHANNEL_APP = "app"
+CHANNEL_SMART_ORDER = "smart_order"
+CHANNEL_INAPP = "inapp"
+CHANNEL_AUTO_PAY = "auto_pay"
+
+_CHANNEL_TAGS = (
+    CHANNEL_AUTO_PAY,
+    CHANNEL_INAPP,
+    CHANNEL_SMART_ORDER,
+    CHANNEL_APP,
+)
+
+
+@dataclass(slots=True)
+class ParsedMessage:
+    """The result of parsing a single phone notification."""
+
+    raw: str
+    matched: bool
+    brand: str | None = None
+    card_ref: str | None = None
+    amount: float = 0.0
+    currency: str = "KRW"
+    foreign: bool = False
+    cancelled: bool = False
+    installment_months: int | None = None
+    kind: str | None = None
+    merchant: str | None = None
+    occurred_at: datetime | None = None
+    cumulative: float | None = None
+    categories: tuple[str, ...] = ()
+    error: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        """Return True when the message was parsed successfully."""
+        return self.matched and self.error is None
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a JSON serialisable representation."""
+        return {
+            "matched": self.matched,
+            "brand": self.brand,
+            "card_ref": self.card_ref,
+            "amount": self.amount,
+            "currency": self.currency,
+            "foreign": self.foreign,
+            "cancelled": self.cancelled,
+            "installment_months": self.installment_months,
+            "kind": self.kind,
+            "merchant": self.merchant,
+            "cumulative": self.cumulative,
+            "categories": list(self.categories),
+            "occurred_at": self.occurred_at.isoformat() if self.occurred_at else None,
+            "error": self.error,
+        }
+
+
+@dataclass(slots=True)
+class Transaction:
+    """A parsed card transaction kept in the integration ledger."""
+
+    id: str
+    occurred_at: datetime
+    amount: float
+    merchant: str
+    card_slug: str = ""
+    brand: str | None = None
+    card_ref: str | None = None
+    kind: str | None = None
+    installment_months: int | None = None
+    currency: str = "KRW"
+    foreign: bool = False
+    cancelled: bool = False
+    is_cancellation: bool = False
+    cumulative: float | None = None
+    categories: tuple[str, ...] = ()
+    tags: set[str] = field(default_factory=set)
+    raw: str = ""
+    manual: bool = False
+    counts_qualifying: bool = True
+
+    @property
+    def channel(self) -> str:
+        """Return the payment channel tag, defaulting to the offline store."""
+        for tag in _CHANNEL_TAGS:
+            if tag in self.tags:
+                return tag
+        return CHANNEL_OFFLINE
+
+    @property
+    def counts_discount(self) -> bool:
+        """Return False when the transaction was cancelled or refunded."""
+        return not self.cancelled and not self.is_cancellation
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON serialisable representation."""
+        return {
+            "id": self.id,
+            "occurred_at": self.occurred_at.isoformat(),
+            "amount": self.amount,
+            "merchant": self.merchant,
+            "card_slug": self.card_slug,
+            "brand": self.brand,
+            "card_ref": self.card_ref,
+            "kind": self.kind,
+            "installment_months": self.installment_months,
+            "currency": self.currency,
+            "foreign": self.foreign,
+            "cancelled": self.cancelled,
+            "is_cancellation": self.is_cancellation,
+            "cumulative": self.cumulative,
+            "categories": list(self.categories),
+            "tags": sorted(self.tags),
+            "raw": self.raw,
+            "manual": self.manual,
+            "counts_qualifying": self.counts_qualifying,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Transaction":
+        """Build a transaction from stored data."""
+        return cls(
+            id=data["id"],
+            occurred_at=datetime.fromisoformat(data["occurred_at"]),
+            amount=float(data.get("amount", 0)),
+            merchant=data.get("merchant", ""),
+            card_slug=data.get("card_slug", ""),
+            brand=data.get("brand"),
+            card_ref=data.get("card_ref"),
+            kind=data.get("kind"),
+            installment_months=data.get("installment_months"),
+            currency=data.get("currency", "KRW"),
+            foreign=bool(data.get("foreign")),
+            cancelled=bool(data.get("cancelled")),
+            is_cancellation=bool(data.get("is_cancellation")),
+            cumulative=data.get("cumulative"),
+            categories=tuple(data.get("categories", ())),
+            tags=set(data.get("tags", ())),
+            raw=data.get("raw", ""),
+            manual=bool(data.get("manual")),
+            counts_qualifying=bool(data.get("counts_qualifying", True)),
+        )
+
+
+@dataclass(slots=True)
+class Area:
+    """A benefit area (영역) inside a service."""
+
+    id: str
+    name: str
+    rate: float = 0.0
+    fixed_amount: float | None = None
+    per_txn_cap: float | None = None
+    min_amount: float | None = None
+    daily_count: int | None = None
+    monthly_count: int | None = None
+    start: time | None = None
+    end: time | None = None
+    weekdays: frozenset[int] | None = None
+    channels: frozenset[str] | None = None
+    categories: frozenset[str] = frozenset()
+    exclude_keywords: tuple[str, ...] = ()
+    priority: int = 0
+
+    def time_allowed(self, local_time: time) -> bool:
+        """Return True when the area schedule covers the given time."""
+        if self.start is None or self.end is None:
+            return True
+        if self.start <= self.end:
+            return self.start <= local_time < self.end
+        return local_time >= self.start or local_time < self.end
+
+    def weekday_allowed(self, weekday: int) -> bool:
+        """Return True when the area applies on the given weekday."""
+        return self.weekdays is None or weekday in self.weekdays
+
+
+@dataclass(slots=True)
+class Service:
+    """A benefit service (Time/Daily/Monthly/Movie) with its areas."""
+
+    id: str
+    name: str
+    areas: tuple[Area, ...] = ()
+
+    def area(self, area_id: str) -> Area | None:
+        """Return the area with the given id."""
+        for area in self.areas:
+            if area.id == area_id:
+                return area
+        return None
+
+
+@dataclass(slots=True)
+class Tier:
+    """A previous-month spend tier and the limits it unlocks."""
+
+    min_spend: float
+    limits: dict[str, float] = field(default_factory=dict)
+    monthly_cap: float = 0.0
+    reward: float = 0.0
+
+    def limit_for(self, service_id: str) -> float:
+        """Return the monthly limit for a service."""
+        return float(self.limits.get(service_id, 0.0))
+
+
+@dataclass(slots=True)
+class CardProfile:
+    """A card configuration used by the parser and the rule engine."""
+
+    slug: str
+    name: str
+    brand: str | None = None
+    product: str | None = None
+    card_ref: str | None = None
+    kind: str | None = None
+    holder: str | None = None
+    group: str | None = None
+    billing_day: int = 1
+    reset_basis: str = "calendar"
+    transit_type: str = "mobile"
+    registered_month: str | None = None
+    plan_day: bool = True
+    timezone: tzinfo | None = None
+    template_id: str = "shinhan"
+    template: str | None = None
+    detect_keywords: tuple[str, ...] = ()
+    exclude_keywords: tuple[str, ...] = ()
+    tiers: tuple[Tier, ...] = ()
+    services: tuple[Service, ...] = ()
+    exclusions: tuple[dict[str, Any], ...] = ()
+    category_overrides: dict[str, list[str]] = field(default_factory=dict)
+
+    def service(self, service_id: str) -> Service | None:
+        """Return the service with the given id."""
+        for service in self.services:
+            if service.id == service_id:
+                return service
+        return None
+
+    def tier_for(self, spend: float) -> Tier:
+        """Return the highest tier reached with the given previous spend."""
+        selected = self.tiers[0] if self.tiers else Tier(min_spend=0)
+        for tier in sorted(self.tiers, key=lambda item: item.min_spend):
+            if spend >= tier.min_spend:
+                selected = tier
+        return selected
+
+
+@dataclass(frozen=True, slots=True)
+class Period:
+    """A benefit period window (inclusive dates)."""
+
+    key: str
+    start: date
+    end: date
+
+    def contains(self, day: date) -> bool:
+        """Return True when the date falls inside the period."""
+        return self.start <= day <= self.end

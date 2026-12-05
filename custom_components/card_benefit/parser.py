@@ -1,0 +1,233 @@
+"""Parse card usage messages into structured data."""
+
+from __future__ import annotations
+
+import re
+import unicodedata
+from collections.abc import Iterable, Mapping
+from datetime import date, datetime, time, tzinfo
+from typing import Any
+
+from . import categories, presets
+from .models import ParsedMessage
+
+_WHITESPACE = re.compile(r"[ \t\u00a0\u200b]+")
+_CUMULATIVE = re.compile(r"누적\s*([\d,]+)\s*원?")
+_CURRENCIES = {
+    "엔": "JPY",
+    "JPY": "JPY",
+    "달러": "USD",
+    "USD": "USD",
+    "유로": "EUR",
+    "EUR": "EUR",
+}
+
+
+def normalize(text: str) -> str:
+    """Normalize a notification text for matching.
+
+    NFC keeps Hangul composed, NFKC turns full-width characters into their
+    half-width counterparts (common when messages are copied), and whitespace is
+    collapsed because Korean card messages vary in spacing.
+    """
+    value = unicodedata.normalize("NFC", text or "")
+    value = unicodedata.normalize("NFKC", value)
+    return _WHITESPACE.sub(" ", value).strip()
+
+
+def _number(value: str | None) -> float:
+    """Parse a Korean amount such as ``8,700`` into a float."""
+    if not value:
+        return 0.0
+    digits = re.sub(r"[^\d.]", "", value)
+    if not digits:
+        return 0.0
+    try:
+        return float(digits)
+    except ValueError:
+        return 0.0
+
+
+def _parse_time(value: str | None) -> time | None:
+    """Parse an ``HH:MM`` time, tolerating a missing zero padding."""
+    if not value:
+        return None
+    match = re.fullmatch(r"\s*(\d{1,2})\s*:\s*(\d{1,2})\s*", value)
+    if not match:
+        return None
+    hour, minute = int(match.group(1)), int(match.group(2))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return time(hour=hour, minute=minute)
+
+
+def _parse_date(value: str | None, reference: datetime) -> date | None:
+    """Parse ``MM/DD`` and infer the year from the notification time.
+
+    Messages have no year. A December transaction received in January belongs to
+    the previous year and a January transaction received in December belongs to
+    the next year.
+    """
+    if not value:
+        return None
+    numbers = re.findall(r"\d+", value)
+    if len(numbers) < 2:
+        return None
+    month, day = int(numbers[0]), int(numbers[1])
+    if not (1 <= month <= 12 and 1 <= day <= 31):
+        return None
+
+    # Messages arrive immediately, so only the December/January boundary can
+    # cross a year. Older month mismatches are stale messages and keep the
+    # reference year.
+    year = reference.year
+    if reference.month == 1 and month == 12:
+        year -= 1
+    elif reference.month == 12 and month == 1:
+        year += 1
+
+    try:
+        return date(year, month, day)
+    except ValueError:
+        return None
+
+
+def split_cumulative(text: str) -> tuple[str, float | None]:
+    """Split a raw merchant field into the merchant and the optional 누적 total."""
+    match = _CUMULATIVE.search(text)
+    if not match:
+        return text.strip(), None
+    merchant = text[: match.start()].strip(" ,/|")
+    return merchant, _number(match.group(1))
+
+
+def _currency(value: str | None) -> str:
+    """Map a currency label to an ISO currency code."""
+    if not value:
+        return "KRW"
+    return _CURRENCIES.get(value.strip(), value.strip())
+
+
+def parse_message(
+    message: str,
+    *,
+    template_id: str | None = None,
+    template: str | None = None,
+    overrides: Mapping[str, Iterable[str]] | None = None,
+    posted_at: datetime | None = None,
+    tz: tzinfo | None = None,
+) -> ParsedMessage:
+    """Parse a single phone notification.
+
+    ``template`` wins over ``template_id``. ``posted_at`` is the notification
+    time and is used to infer the missing year and time. It never raises: a
+    message that does not match returns ``matched=False`` with an ``error``.
+    """
+    raw = message or ""
+    reference = posted_at or datetime.now(tz)
+    text = normalize(raw)
+
+    patterns: list[str] = []
+    template_id = template_id or presets.TEMPLATE_SHINHAN
+    if template:
+        patterns.append(template)
+    elif template_id in presets.TEMPLATES:
+        # One card receives both domestic and foreign messages, so a preset
+        # card tries the foreign pattern as well.
+        patterns.append(presets.TEMPLATES[template_id]["pattern"])
+        if template_id == presets.TEMPLATE_SHINHAN:
+            patterns.append(presets.TEMPLATES[presets.TEMPLATE_SHINHAN_FOREIGN]["pattern"])
+    else:
+        return ParsedMessage(raw=raw, matched=False, error="template_missing")
+
+    match = None
+    for pattern in patterns:
+        try:
+            compiled = re.compile(pattern, re.IGNORECASE)
+        except re.error as err:
+            return ParsedMessage(raw=raw, matched=False, error=f"invalid_template: {err}")
+        match = compiled.search(text)
+        if match is not None:
+            break
+
+    if match is None:
+        return ParsedMessage(raw=raw, matched=False, error="no_match")
+
+    data = match.groupdict()
+    error: str | None = None
+
+    foreign = bool(data.get("foreign_amount"))
+    amount = _number(data.get("foreign_amount") if foreign else data.get("amount"))
+    if amount <= 0:
+        error = "missing_amount"
+
+    occurred_at: datetime | None = None
+    day = _parse_date(data.get("date"), reference)
+    if day is None:
+        error = error or "invalid_date"
+    else:
+        parsed_time = _parse_time(data.get("time"))
+        if parsed_time is None:
+            parsed_time = reference.time().replace(microsecond=0)
+        occurred_at = datetime.combine(day, parsed_time, tzinfo=reference.tzinfo)
+
+    merchant_raw = (data.get("merchant") or "").strip()
+    merchant, cumulative = split_cumulative(merchant_raw)
+    if not merchant:
+        error = error or "missing_merchant"
+
+    installment_months: int | None = None
+    if data.get("installment"):
+        try:
+            installment_months = int(data["installment"])
+        except ValueError:
+            installment_months = None
+
+    kind = data.get("kind")
+    if installment_months:
+        kind = "할부"
+    elif kind is None and data.get("kind_word"):
+        kind = data["kind_word"]
+    if kind is None and data.get("card_kind") == "체크":
+        kind = "체크"
+    if foreign and not kind:
+        kind = "해외"
+
+    if data.get("cumulative"):
+        cumulative = _number(data["cumulative"])
+
+    resolved = categories.resolve(merchant, overrides)
+
+    return ParsedMessage(
+        raw=raw,
+        matched=True,
+        brand=data.get("brand"),
+        card_ref=data.get("card_ref"),
+        amount=amount,
+        currency=_currency(data.get("currency")) if foreign else "KRW",
+        foreign=foreign,
+        cancelled="취소" in (data.get("action") or ""),
+        installment_months=installment_months,
+        kind=kind,
+        merchant=merchant,
+        occurred_at=occurred_at,
+        cumulative=cumulative,
+        categories=resolved,
+        error=error,
+    )
+
+
+def validate_template(template: str) -> dict[str, Any]:
+    """Validate a user supplied template and report the captured groups."""
+    try:
+        compiled = re.compile(template, re.IGNORECASE)
+    except re.error as err:
+        return {"valid": False, "error": str(err), "groups": []}
+
+    groups = list(compiled.groupindex)
+    missing = [group for group in ("amount", "merchant") if group not in groups]
+    return {
+        "valid": not missing,
+        "error": f"missing groups: {', '.join(missing)}" if missing else None,
+        "groups": groups,
+    }

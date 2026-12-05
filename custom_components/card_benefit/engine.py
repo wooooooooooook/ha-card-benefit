@@ -1,0 +1,636 @@
+"""Benefit rule engine.
+
+The engine is deliberately a full recompute over the stored ledger instead of
+an incremental counter: the official benefit rules depend on the order of
+transactions ("영역별 이용 순서대로 적용"), restore limits when a transaction is
+cancelled, and double the rate for the first Plan Day transaction. A few hundred
+transactions per month make the recompute cheap and always correct.
+"""
+
+from __future__ import annotations
+
+import difflib
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, tzinfo
+from typing import Any
+
+from . import periods
+from .models import Area, CardProfile, Service, Transaction, Tier
+
+CANCEL_WINDOW_DAYS = 7
+MERCHANT_MATCH_RATIO = 0.5
+PLAN_DAY_SERVICES = frozenset({"time_plan", "daily_plan"})
+PLAN_DAY_TIER_GRANT = 400_000
+
+
+@dataclass(slots=True)
+class AreaState:
+    """The usage and remaining limits of a benefit area."""
+
+    id: str
+    name: str
+    service_id: str
+    service_name: str
+    rate: float
+    per_txn_cap: float | None = None
+    used_spend: float = 0.0
+    discount: float = 0.0
+    count_daily: int = 0
+    count_monthly: int = 0
+    remaining_daily: int | None = None
+    remaining_monthly: int | None = None
+    spendable: float = 0.0
+    spendable_per_transaction: float = 0.0
+    eligible_now: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a JSON serialisable representation."""
+        return {
+            "area": self.id,
+            "name": self.name,
+            "service": self.service_id,
+            "rate": self.rate,
+            "per_txn_cap": self.per_txn_cap,
+            "used_spend": self.used_spend,
+            "discount": self.discount,
+            "remaining_daily": self.remaining_daily,
+            "remaining_monthly": self.remaining_monthly,
+            "spendable": self.spendable,
+            "spendable_per_transaction": self.spendable_per_transaction,
+            "eligible_now": self.eligible_now,
+        }
+
+
+@dataclass(slots=True)
+class ServiceState:
+    """The usage and remaining monthly limit of a benefit service."""
+
+    id: str
+    name: str
+    limit: float
+    used: float
+    remaining: float
+    spendable: float
+    areas: dict[str, AreaState] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a JSON serialisable representation."""
+        return {
+            "service": self.id,
+            "name": self.name,
+            "limit": self.limit,
+            "used": self.used,
+            "remaining": self.remaining,
+            "spendable": self.spendable,
+            "areas": {key: area.as_dict() for key, area in self.areas.items()},
+        }
+
+
+@dataclass(slots=True)
+class CardState:
+    """The evaluated benefit state of one card (or card group)."""
+
+    month_key: str
+    period_start: date
+    period_end: date
+    previous_month_spend: float
+    tier_min_spend: float
+    tier_index: int
+    qualified: bool
+    reward: float
+    month_benefit: float
+    month_benefit_limit: float
+    month_benefit_remaining: float
+    services: dict[str, ServiceState] = field(default_factory=dict)
+    discounts: list[dict[str, Any]] = field(default_factory=list)
+    skipped: list[dict[str, Any]] = field(default_factory=list)
+    last_transaction: dict[str, Any] | None = None
+
+    @property
+    def benefit_rate(self) -> float:
+        """Return the percentage of the monthly limit already used."""
+        if self.month_benefit_limit <= 0:
+            return 0.0
+        return round(self.month_benefit * 100 / self.month_benefit_limit, 1)
+
+
+def _merchant_ratio(first: str, second: str) -> float:
+    """Return how similar two merchant names are."""
+    if not first or not second:
+        return 0.0
+    if first == second:
+        return 1.0
+    if first in second or second in first:
+        return 1.0
+    return difflib.SequenceMatcher(None, first, second).ratio()
+
+
+def link_cancellations(
+    transactions: Iterable[Transaction],
+    *,
+    window_days: int = CANCEL_WINDOW_DAYS,
+) -> list[Transaction]:
+    """Match cancellation messages to their original transaction.
+
+    A cancellation is matched on amount, merchant similarity and time proximity
+    and flags the original as cancelled, which restores the consumed limits on
+    the next recompute.
+    """
+    items = list(transactions)
+    cancellations = sorted(
+        (item for item in items if item.is_cancellation),
+        key=lambda item: item.occurred_at,
+    )
+
+    for cancel in cancellations:
+        best: tuple[float, float, Transaction] | None = None
+        for original in items:
+            if original is cancel or original.cancelled or original.is_cancellation:
+                continue
+            if abs(original.amount - cancel.amount) > 1:
+                continue
+            if abs((cancel.occurred_at - original.occurred_at).total_seconds()) > (
+                window_days * 86_400
+            ):
+                continue
+            ratio = _merchant_ratio(original.merchant, cancel.merchant)
+            if ratio < MERCHANT_MATCH_RATIO:
+                continue
+            score = (ratio, -abs((cancel.occurred_at - original.occurred_at).total_seconds()))
+            if best is None or score > best[:2]:
+                best = (*score, original)
+
+        if best is not None:
+            best[2].cancelled = True
+
+    return items
+
+
+def _exclusion_matches(rule: dict[str, Any], transaction: Transaction) -> bool:
+    """Return True when a transaction matches an exclusion rule."""
+    tags = {str(tag).casefold() for tag in rule.get("tags", ())}
+    if tags and transaction.tags & tags:
+        return True
+
+    kinds = rule.get("kinds") or ()
+    if kinds and transaction.kind in kinds:
+        return True
+
+    merchant = transaction.merchant.casefold()
+    if any(str(keyword).casefold() in merchant for keyword in rule.get("keywords", ())):
+        return True
+
+    rule_categories = rule.get("categories") or ()
+    return bool(rule_categories and set(rule_categories) & set(transaction.categories))
+
+
+def exclusion_for(
+    profile: CardProfile, transaction: Transaction
+) -> dict[str, Any] | None:
+    """Return the first exclusion rule matched by the transaction."""
+    for rule in profile.exclusions:
+        if _exclusion_matches(rule, transaction):
+            return rule
+    return None
+
+
+def _skip_reason(transaction: Transaction) -> str | None:
+    """Return why a transaction can never consume a limit, if it cannot."""
+    if transaction.cancelled:
+        return "취소된 거래"
+    if transaction.is_cancellation:
+        return "취소 알림"
+    if transaction.foreign:
+        return "해외 거래 (한도 제외)"
+    if transaction.amount <= 0:
+        return "금액 없음"
+    return None
+
+
+def _match_area(
+    profile: CardProfile, transaction: Transaction, local: datetime
+) -> tuple[Service, Area] | None:
+    """Return the best matching area for a transaction.
+
+    Areas are compared by priority so a cafe merchant that also carries a
+    restaurant category wins the cafe benefit, as the official rules require.
+    """
+    best: tuple[Service, Area] | None = None
+    channel = transaction.channel
+
+    for service in profile.services:
+        for area in service.areas:
+            if area.categories and not (area.categories & set(transaction.categories)):
+                continue
+            if area.channels and channel not in area.channels:
+                continue
+            if not area.time_allowed(local.time()):
+                continue
+            if not area.weekday_allowed(local.weekday()):
+                continue
+            if any(
+                keyword.casefold() in transaction.merchant.casefold()
+                for keyword in area.exclude_keywords
+            ):
+                continue
+            if best is None or area.priority > best[1].priority:
+                best = (service, area)
+
+    return best
+
+
+def previous_month_spend(
+    profile: CardProfile,
+    transactions: Iterable[Transaction],
+    now: datetime,
+    tz: tzinfo | None = None,
+) -> float:
+    """Return the previous-month qualifying spend used for the tier.
+
+    Transactions excluded from the previous-month spend (taxes, utilities,
+    insurance, ...) never count. With a physical transit card the transit
+    spend of two months ago counts instead, because transit is billed late.
+    """
+    tz = tz or profile.timezone or now.tzinfo
+    start, end = periods.previous_month_bounds(now, tz)
+    total = 0.0
+
+    for transaction in transactions:
+        if not transaction.counts_discount or not transaction.counts_qualifying:
+            continue
+        day = periods.local_date(transaction.occurred_at, tz)
+        if not (start <= day <= end):
+            continue
+        if profile.transit_type == "physical" and "transit" in transaction.categories:
+            continue
+        rule = exclusion_for(profile, transaction)
+        if rule is not None and rule.get("exclude_qualifying"):
+            continue
+        total += transaction.amount
+
+    if profile.transit_type == "physical":
+        today = periods.local_date(now, tz)
+        transit_start, transit_end = periods.month_bounds(
+            periods.add_months(today.replace(day=1), -2)
+        )
+        for transaction in transactions:
+            if "transit" not in transaction.categories:
+                continue
+            if not transaction.counts_discount:
+                continue
+            day = periods.local_date(transaction.occurred_at, tz)
+            if not (transit_start <= day <= transit_end):
+                continue
+            rule = exclusion_for(profile, transaction)
+            if rule is not None and rule.get("exclude_qualifying"):
+                continue
+            total += transaction.amount
+
+    return total
+
+
+def _spendable(area: Area, remaining: float) -> float:
+    """Return how much can still be spent before an area limit runs out."""
+    if remaining <= 0:
+        return 0.0
+    if area.rate > 0:
+        return remaining / area.rate
+    return remaining
+
+
+def evaluate(
+    profile: CardProfile,
+    transactions: Iterable[Transaction],
+    now: datetime,
+    *,
+    group_transactions: Iterable[Transaction] | None = None,
+) -> CardState:
+    """Evaluate every benefit rule for the current period."""
+    tz = profile.timezone or now.tzinfo
+    period = periods.current_period(
+        now, tz, reset_basis=profile.reset_basis, billing_day=profile.billing_day
+    )
+
+    ledger = [transaction for transaction in transactions if transaction.occurred_at]
+    ledger = link_cancellations(ledger)
+    ledger.sort(key=lambda item: (item.occurred_at, item.id))
+
+    if group_transactions is None:
+        group_ledger = ledger
+    else:
+        group_ledger = link_cancellations(
+            [transaction for transaction in group_transactions if transaction.occurred_at]
+        )
+        group_ledger.sort(key=lambda item: (item.occurred_at, item.id))
+
+    previous_spend = previous_month_spend(profile, group_ledger, now, tz)
+    if profile.registered_month:
+        grace_key = periods.shift_month_key(profile.registered_month[:7], 1)
+        current_key = periods.month_key(periods.local_date(now, tz))
+        # The first-month grace applies only during the month after the card
+        # was registered, not to every following month.
+        if current_key == grace_key:
+            previous_spend = max(previous_spend, PLAN_DAY_TIER_GRANT)
+
+    tier = profile.tier_for(previous_spend)
+    tier_index = profile.tiers.index(tier) if profile.tiers else 0
+
+    service_limits = {
+        service.id: tier.limit_for(service.id) for service in profile.services
+    }
+    service_used = {service_id: 0.0 for service_id in service_limits}
+    area_states: dict[tuple[str, str], AreaState] = {}
+    for service in profile.services:
+        for area in service.areas:
+            area_states[(service.id, area.id)] = AreaState(
+                id=area.id,
+                name=area.name,
+                service_id=service.id,
+                service_name=service.name,
+                rate=area.rate,
+                per_txn_cap=area.per_txn_cap,
+            )
+
+    daily_counts: dict[tuple[str, str], int] = {}
+    monthly_counts: dict[tuple[str, str], int] = {}
+    plan_day_used: set[str] = set()
+    month_benefit = 0.0
+    discounts: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    last_transaction: dict[str, Any] | None = None
+
+    period_transactions = [
+        transaction
+        for transaction in ledger
+        if period.contains(periods.local_date(transaction.occurred_at, tz))
+    ]
+
+    for transaction in period_transactions:
+        if last_transaction is None or transaction.occurred_at >= datetime.fromisoformat(
+            last_transaction["occurred_at"]
+        ):
+            last_transaction = transaction.to_dict()
+
+        reason = _skip_reason(transaction)
+        if reason is not None:
+            skipped.append({"id": transaction.id, "reason": reason})
+            continue
+
+        rule = exclusion_for(profile, transaction)
+        if rule is not None and rule.get("exclude_discount"):
+            skipped.append(
+                {
+                    "id": transaction.id,
+                    "merchant": transaction.merchant,
+                    "reason": f"할인 제외: {rule.get('name', rule.get('id'))}",
+                }
+            )
+            continue
+
+        local = transaction.occurred_at.astimezone(tz)
+        matched = _match_area(profile, transaction, local)
+        if matched is None:
+            skipped.append(
+                {
+                    "id": transaction.id,
+                    "merchant": transaction.merchant,
+                    "reason": "영역 미매칭",
+                }
+            )
+            continue
+
+        service, area = matched
+        state = area_states[(service.id, area.id)]
+        day = local.date()
+
+        if area.min_amount is not None and transaction.amount < area.min_amount:
+            skipped.append(
+                {
+                    "id": transaction.id,
+                    "merchant": transaction.merchant,
+                    "reason": "최소 결제금액 미달",
+                }
+            )
+            continue
+
+        daily_key = (service.id, area.id, periods.day_key(day))
+        monthly_key = (service.id, area.id, period.key)
+        if (
+            area.daily_count is not None
+            and daily_counts.get(daily_key, 0) >= area.daily_count
+        ):
+            skipped.append(
+                {
+                    "id": transaction.id,
+                    "merchant": transaction.merchant,
+                    "reason": "일 할인 횟수 초과",
+                }
+            )
+            continue
+        if (
+            area.monthly_count is not None
+            and monthly_counts.get(monthly_key, 0) >= area.monthly_count
+        ):
+            skipped.append(
+                {
+                    "id": transaction.id,
+                    "merchant": transaction.merchant,
+                    "reason": "월 할인 횟수 초과",
+                }
+            )
+            continue
+
+        limit = service_limits.get(service.id, 0.0)
+        used = service_used.get(service.id, 0.0)
+        remaining = max(0.0, limit - used)
+        if remaining <= 0:
+            skipped.append(
+                {
+                    "id": transaction.id,
+                    "merchant": transaction.merchant,
+                    "reason": f"{service.name} 한도 소진",
+                }
+            )
+            continue
+
+        eligible = transaction.amount
+        if area.per_txn_cap is not None:
+            eligible = min(eligible, area.per_txn_cap)
+        base = min(eligible, remaining)
+
+        plan_day = bool(
+            profile.plan_day
+            and day.day == 1
+            and service.id in PLAN_DAY_SERVICES
+            and service.id not in plan_day_used
+        )
+        rate = area.rate * (2 if plan_day else 1)
+
+        if area.fixed_amount is not None:
+            discount = min(area.fixed_amount, base)
+        else:
+            discount = base * rate
+        discount = min(discount, remaining)
+
+        if tier.monthly_cap > 0 and month_benefit + discount > tier.monthly_cap:
+            discount = max(0.0, tier.monthly_cap - month_benefit)
+
+        discount = float(int(discount))
+        if discount <= 0:
+            skipped.append(
+                {
+                    "id": transaction.id,
+                    "merchant": transaction.merchant,
+                    "reason": "할인액 0",
+                }
+            )
+            continue
+
+        service_used[service.id] = used + base
+        month_benefit += discount
+        daily_counts[daily_key] = daily_counts.get(daily_key, 0) + 1
+        monthly_counts[monthly_key] = monthly_counts.get(monthly_key, 0) + 1
+        if plan_day:
+            plan_day_used.add(service.id)
+
+        state.used_spend += base
+        state.discount += discount
+        state.count_daily += 1
+        state.count_monthly += 1
+
+        discounts.append(
+            {
+                "transaction_id": transaction.id,
+                "merchant": transaction.merchant,
+                "amount": transaction.amount,
+                "occurred_at": transaction.occurred_at.isoformat(),
+                "service": service.id,
+                "area": area.id,
+                "area_name": area.name,
+                "eligible": base,
+                "rate": rate,
+                "plan_day": plan_day,
+                "discount": discount,
+            }
+        )
+
+    services: dict[str, ServiceState] = {}
+    for service in profile.services:
+        limit = service_limits.get(service.id, 0.0)
+        used = service_used.get(service.id, 0.0)
+        remaining = max(0.0, limit - used)
+        service_state = ServiceState(
+            id=service.id,
+            name=service.name,
+            limit=limit,
+            used=used,
+            remaining=remaining,
+            spendable=0.0,
+        )
+
+        best_rate = max((area.rate for area in service.areas), default=0.0)
+        service_state.spendable = remaining / best_rate if best_rate > 0 else 0.0
+
+        for area in service.areas:
+            state = area_states[(service.id, area.id)]
+            if area.daily_count is not None:
+                state.remaining_daily = max(0, area.daily_count - state.count_daily)
+            if area.monthly_count is not None:
+                state.remaining_monthly = max(0, area.monthly_count - state.count_monthly)
+            state.spendable = _spendable(area, remaining)
+            state.spendable_per_transaction = (
+                min(state.spendable, area.per_txn_cap)
+                if area.per_txn_cap is not None
+                else state.spendable
+            )
+            now_local = now.astimezone(tz)
+            state.eligible_now = bool(
+                area.time_allowed(now_local.time())
+                and area.weekday_allowed(now_local.weekday())
+                and remaining > 0
+                and (state.remaining_daily is None or state.remaining_daily > 0)
+            )
+            service_state.areas[area.id] = state
+
+        services[service.id] = service_state
+
+    return CardState(
+        month_key=period.key,
+        period_start=period.start,
+        period_end=period.end,
+        previous_month_spend=previous_spend,
+        tier_min_spend=tier.min_spend,
+        tier_index=tier_index,
+        qualified=previous_spend >= tier.min_spend and tier.min_spend > 0,
+        reward=tier.reward,
+        month_benefit=month_benefit,
+        month_benefit_limit=tier.monthly_cap,
+        month_benefit_remaining=max(0.0, tier.monthly_cap - month_benefit),
+        services=services,
+        discounts=discounts,
+        skipped=skipped,
+        last_transaction=last_transaction,
+    )
+
+
+def quote(
+    profile: CardProfile,
+    transactions: Iterable[Transaction],
+    candidate: Transaction,
+    now: datetime,
+    *,
+    group_transactions: Iterable[Transaction] | None = None,
+) -> dict[str, Any]:
+    """Return the expected discount and remaining limits of one purchase."""
+    ledger = list(transactions)
+    baseline = evaluate(profile, ledger, now, group_transactions=group_transactions)
+    after = evaluate(
+        profile,
+        [*ledger, candidate],
+        now,
+        group_transactions=group_transactions,
+    )
+
+    matched = None
+    if candidate.occurred_at is not None:
+        local = candidate.occurred_at.astimezone(profile.timezone or now.tzinfo)
+        matched = _match_area(profile, candidate, local)
+
+    delta = after.month_benefit - baseline.month_benefit
+    result: dict[str, Any] = {
+        "discount": round(delta, 0),
+        "month_benefit": after.month_benefit,
+        "month_benefit_remaining": after.month_benefit_remaining,
+        "eligible": False,
+    }
+
+    if matched is None:
+        result["reason"] = "영역 미매칭 또는 할인 제외"
+        return result
+
+    service, area = matched
+    before_service = baseline.services.get(service.id)
+    after_service = after.services.get(service.id)
+    after_area = after_service.areas.get(area.id) if after_service else None
+    before_area = before_service.areas.get(area.id) if before_service else None
+
+    result.update(
+        {
+            "eligible": delta > 0,
+            "service": service.id,
+            "service_name": service.name,
+            "area": area.id,
+            "area_name": area.name,
+            "rate": area.rate * (2 if profile.plan_day and candidate.occurred_at.day == 1 else 1),
+            "per_txn_cap": area.per_txn_cap,
+            "remaining": after_service.remaining if after_service else 0.0,
+            "spendable": after_area.spendable if after_area else 0.0,
+            "count_remaining": (
+                after_area.remaining_daily if after_area is not None
+                else before_area.remaining_daily if before_area is not None
+                else None
+            ),
+        }
+    )
+    return result

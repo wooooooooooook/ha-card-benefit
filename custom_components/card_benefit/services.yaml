@@ -1,0 +1,187 @@
+parse_message:
+  name: 메시지 직접 입력
+  description: >-
+    알림 센서를 거치지 않고 카드 사용내역 SMS를 직접 파싱해 저장합니다.
+    중복 알림으로 센서가 갱신되지 않을 때 사용하세요.
+  fields:
+    card:
+      name: 카드
+      description: 카드 subentry의 slug (예 shinhan_0330).
+      required: true
+      selector:
+        text:
+    message:
+      name: 메시지
+      description: 파싱할 SMS 본문.
+      required: true
+      selector:
+        text:
+          multiline: true
+    posted_at:
+      name: 알림 시각
+      description: 연도와 시간 추론에 쓸 알림 수신 시각. 비우면 현재 시각.
+      required: false
+      selector:
+        datetime:
+    save:
+      name: 저장
+      description: 끄면 파싱 결과만 반환하고 원장에 저장하지 않습니다.
+      required: false
+      default: true
+      selector:
+        boolean:
+
+tag_transaction:
+  name: 거래 태그 지정
+  description: >-
+    SMS로 판별할 수 없는 채널·무이자할부·포인트 사용·프로모션 여부를 거래에
+    표시합니다 (offline, app, smart_order, inapp, auto_pay, interest_free,
+    point_use, promo).
+  fields:
+    card:
+      name: 카드
+      description: 카드 subentry의 slug.
+      required: true
+      selector:
+        text:
+    transaction_id:
+      name: 거래 ID
+      description: 원장에 저장된 거래 ID.
+      required: true
+      selector:
+        text:
+    tags:
+      name: 태그
+      description: 추가할 태그 목록.
+      required: true
+      selector:
+        text:
+
+remove_transaction:
+  name: 거래 삭제
+  description: 잘못 파싱된 거래를 원장에서 삭제합니다.
+  fields:
+    card:
+      name: 카드
+      description: 카드 subentry의 slug.
+      required: true
+      selector:
+        text:
+    transaction_id:
+      name: 거래 ID
+      description: 삭제할 거래 ID.
+      required: true
+      selector:
+        text:
+
+adjust_spend:
+  name: 실적 보정
+  description: >-
+    SMS로 잡히지 않는 전월 실적(후불교통, 통합 도입 이전 사용분)을 보정합니다.
+    보정 거래는 실적에만 더해지고 할인은 받지 않습니다.
+  fields:
+    card:
+      name: 카드
+      description: 카드 subentry의 slug.
+      required: true
+      selector:
+        text:
+    amount:
+      name: 금액
+      description: 보정 금액. 음수면 차감.
+      required: true
+      selector:
+        number:
+          min: -5000000
+          max: 5000000
+          step: 1000
+          mode: box
+          unit_of_measurement: 원
+    month:
+      name: 대상 월
+      description: 보정할 전월 (YYYY-MM). 비우면 지난달.
+      required: false
+      selector:
+        text:
+    reason:
+      name: 사유
+      description: 보정 사유 (진단·속성에 표시).
+      required: false
+      selector:
+        text:
+
+quote:
+  name: 결제 예상 조회
+  description: >-
+    가맹점·금액·시각을 넣으면 어느 영역에 해당하는지, 예상 할인액과 그 영역에
+    남은 사용가능 금액을 반환합니다 (상태는 바꾸지 않음).
+  fields:
+    card:
+      name: 카드
+      description: 카드 subentry의 slug.
+      required: true
+      selector:
+        text:
+    amount:
+      name: 금액
+      description: 결제 예정 금액.
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 5000000
+          step: 100
+          mode: box
+          unit_of_measurement: 원
+    merchant:
+      name: 가맹점
+      description: 가맹점 이름.
+      required: true
+      selector:
+        text:
+    at:
+      name: 시각
+      description: 결제 시각. 비우면 현재.
+      required: false
+      selector:
+        datetime:
+    channel:
+      name: 채널
+      description: 오프라인/앱/스마트오더/인앱/자동납부.
+      required: false
+      default: offline
+      selector:
+        select:
+          options:
+            - offline
+            - app
+            - smart_order
+            - inapp
+            - auto_pay
+
+test_template:
+  name: 템플릿 테스트
+  description: >-
+    저장하지 않고 메시지와 템플릿을 검사합니다. 카드 슬러그를 지정하면 그 카드의
+    프리셋/오버라이드를 사용합니다.
+  fields:
+    card:
+      name: 카드
+      description: 카드 subentry의 slug (선택).
+      required: false
+      selector:
+        text:
+    message:
+      name: 메시지
+      description: 테스트할 SMS 본문.
+      required: true
+      selector:
+        text:
+          multiline: true
+    template:
+      name: 템플릿
+      description: 테스트할 정규식. 비우면 카드/프리셋 템플릿.
+      required: false
+      selector:
+        text:
+          multiline: true

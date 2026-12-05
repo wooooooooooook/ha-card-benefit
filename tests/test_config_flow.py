@@ -1,0 +1,278 @@
+"""Integration tests for the config, subentry and options flows."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+pytest.importorskip("homeassistant")
+
+pytest_plugins = ["pytest_homeassistant_custom_component"]
+
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant
+
+from custom_components.card_benefit import presets
+from custom_components.card_benefit.const import DOMAIN
+from tests.fixtures import SAMPLE_SHINHAN
+
+
+@pytest.fixture(autouse=True)
+def auto_enable_custom_integrations(enable_custom_integrations):
+    """Enable custom integrations for every test."""
+    yield
+
+
+async def _create_entry(hass: HomeAssistant):
+    hass.states.async_set("sensor.phone_last_notification", "idle")
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": "user"}
+    )
+    assert result["type"] == "form"
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"],
+        {
+            "source_entity": "sensor.phone_last_notification",
+            "package_allowlist": "",
+            "detailed_sensors": True,
+        },
+    )
+    assert result["type"] == "create_entry"
+    entry = result["result"]
+    if entry.state is ConfigEntryState.NOT_LOADED:
+        assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.state is ConfigEntryState.LOADED
+    return entry
+
+
+def _card_payload(**overrides):
+    payload = {
+        "name": "신한카드 Discount Plan+",
+        "slug": "shinhan_0330",
+        "brand": "신한카드",
+        "product": "Discount Plan+",
+        "card_ref": "0330",
+        "card_kind": "신용",
+        "holder": "본인",
+        "group": "",
+        "template_id": presets.TEMPLATE_SHINHAN,
+        "template": "",
+        "detect_keywords": "신한",
+        "exclude_keywords": "http, https",
+        "billing_day": 1,
+        "reset_basis": "calendar",
+        "transit_type": "mobile",
+        "registered_month": "",
+        "plan_day": True,
+        "sample": SAMPLE_SHINHAN,
+    }
+    payload.update(overrides)
+    return payload
+
+
+async def test_card_subentry_and_services(hass: HomeAssistant):
+    """A card subentry is created and the services update the sensors."""
+    entry = await _create_entry(hass)
+
+    result = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, "card"), context={"source": "user"}
+    )
+    assert result["type"] == "form"
+
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], _card_payload()
+    )
+    assert result["type"] == "form"
+    assert result["step_id"] == "advanced"
+
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"],
+        {"advanced": json.dumps(presets.advanced_defaults())},
+    )
+    assert result["type"] == "create_entry"
+    await hass.async_block_till_done()
+
+    assert len(entry.subentries) == 1
+    card = next(iter(entry.subentries.values()))
+    assert card.data["slug"] == "shinhan_0330"
+    assert card.data["tiers"] == presets.TIERS
+
+    # The update listener reloaded the entry.
+    assert entry.state is ConfigEntryState.LOADED
+    assert hass.services.has_service(DOMAIN, "parse_message")
+
+    await hass.services.async_call(
+        DOMAIN,
+        "adjust_spend",
+        {"card": "shinhan_0330", "amount": 900_000, "month": "2026-11"},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        DOMAIN,
+        "parse_message",
+        {
+            "card": "shinhan_0330",
+            "message": SAMPLE_SHINHAN,
+            "posted_at": "2026-12-05T09:00:00+09:00",
+        },
+        blocking=True,
+        return_response=True,
+    )
+    await hass.async_block_till_done()
+
+    benefit = next(
+        state
+        for state in hass.states.async_all("sensor")
+        if state.entity_id.endswith("_this_month_benefit")
+    )
+    # 서울아동병원 is a hospital, so it earns the Daily Plan 생활 5% rate
+    # (8,700 × 5% = 435) rather than the Time Plan cafe rate.
+    assert float(benefit.state) == 435
+    assert benefit.attributes["limit"] == 50_000
+    assert benefit.attributes["remaining"] == 49_565
+
+    previous = next(
+        state
+        for state in hass.states.async_all("sensor")
+        if state.entity_id.endswith("_previous_month_spend")
+    )
+    assert float(previous.state) == 900_000
+    assert previous.attributes["tier_min_spend"] == 800_000
+
+    cafe = next(
+        state
+        for state in hass.states.async_all("sensor")
+        if state.entity_id.endswith("_cafe_spendable")
+    )
+    assert float(cafe.state) == 100_000
+    assert cafe.attributes["remaining_daily"] == 1
+
+    response = await hass.services.async_call(
+        DOMAIN,
+        "quote",
+        {
+            "card": "shinhan_0330",
+            "amount": 5_000,
+            "merchant": "스타벅스 강남",
+            "at": "2026-12-05T10:00:00+09:00",
+            "channel": "offline",
+        },
+        blocking=True,
+        return_response=True,
+    )
+    assert response["service"] == "time_plan"
+    assert response["area"] == "cafe"
+    assert response["area"] == "cafe"
+    assert response["discount"] == 500
+    assert response["remaining"] == 5_000
+
+    # Parsing the same message again keeps a single transaction.
+    await hass.services.async_call(
+        DOMAIN,
+        "parse_message",
+        {
+            "card": "shinhan_0330",
+            "message": SAMPLE_SHINHAN,
+            "posted_at": "2026-12-05T09:00:00+09:00",
+        },
+        blocking=True,
+        return_response=True,
+    )
+    await hass.async_block_till_done()
+    benefit = next(
+        state
+        for state in hass.states.async_all("sensor")
+        if state.entity_id.endswith("_this_month_benefit")
+    )
+    assert float(benefit.state) == 435
+
+
+async def test_invalid_slug_and_duplicate(hass: HomeAssistant):
+    """Slug validation and duplicates are reported as form errors."""
+    entry = await _create_entry(hass)
+
+    result = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, "card"), context={"source": "user"}
+    )
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], _card_payload(slug="Bad Slug!")
+    )
+    assert result["type"] == "form"
+    assert result["errors"] == {"slug": "invalid_slug"}
+
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], _card_payload(slug="ok_slug")
+    )
+    assert result["type"] == "form"
+    assert result["step_id"] == "advanced"
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], {"advanced": "{}"}
+    )
+    assert result["type"] == "create_entry"
+    await hass.async_block_till_done()
+
+    result = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, "card"), context={"source": "user"}
+    )
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], _card_payload(slug="ok_slug")
+    )
+    assert result["type"] == "form"
+    assert result["errors"] == {"slug": "duplicate_slug"}
+
+
+async def test_invalid_json_and_template_sample(hass: HomeAssistant):
+    """Bad JSON and a sample that does not parse are rejected."""
+    entry = await _create_entry(hass)
+
+    result = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, "card"), context={"source": "user"}
+    )
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], _card_payload(sample="not a card message")
+    )
+    assert result["type"] == "form"
+    assert "sample" in result["errors"]
+
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], _card_payload()
+    )
+    assert result["type"] == "form"
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], {"advanced": "{not json"}
+    )
+    assert result["type"] == "form"
+    assert result["errors"] == {"advanced": "invalid_json"}
+
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"],
+        {"advanced": json.dumps(presets.advanced_defaults())},
+    )
+    assert result["type"] == "create_entry"
+
+
+async def test_options_flow(hass: HomeAssistant):
+    """Options change retention and sensor detail."""
+    entry = await _create_entry(hass)
+
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] == "form"
+
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            "keep_days": 30,
+            "max_transactions": 100,
+            "detailed_sensors": False,
+            "package_allowlist": "com.samsung.android.messaging",
+        },
+    )
+    assert result["type"] == "create_entry"
+    assert entry.options["keep_days"] == 30
+    assert entry.options["detailed_sensors"] is False
+    assert entry.options["package_allowlist"] == [
+        "com.samsung.android.messaging"
+    ]

@@ -1,0 +1,142 @@
+{
+  "title": "Card Benefit",
+  "config": {
+    "step": {
+      "user": {
+        "title": "카드 혜택 연동",
+        "description": "HA Companion의 마지막 알림 센서와 SMS를 받는 메시지 앱 패키지를 지정하세요.",
+        "data": {
+          "source_entity": "마지막 알림 센서",
+          "package_allowlist": "메시지 앱 패키지",
+          "detailed_sensors": "영역별 상세 센서"
+        },
+        "data_description": {
+          "source_entity": "HA Companion이 만드는 sensor.*_last_notification 엔티티입니다.",
+          "package_allowlist": "이 패키지의 알림만 처리합니다 (쉼표 구분, 비우면 모두). 예: com.samsung.android.messaging",
+          "detailed_sensors": "영역별 남은 사용가능 금액 센서를 추가로 만듭니다 (기본은 서비스별 센서만)."
+        }
+      }
+    },
+    "error": {
+      "entity_not_found": "센서 엔티티를 찾을 수 없습니다."
+    },
+    "abort": {
+      "already_configured": "이미 설정된 알림 센서입니다."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Card Benefit 옵션",
+        "description": "보관 기간, 센서 상세도, 알림 패키지 필터를 바꿉니다.",
+        "data": {
+          "keep_days": "보관 기간 (일)",
+          "max_transactions": "카드당 최대 거래 수",
+          "detailed_sensors": "영역별 상세 센서",
+          "package_allowlist": "메시지 앱 패키지"
+        }
+      }
+    }
+  },
+  "config_subentries": {
+    "card": {
+      "title": "카드",
+      "entry_type": "카드",
+      "step": {
+        "user": {
+          "title": "카드 추가",
+          "description": "카드 정보, 탐지 문구, SMS 템플릿을 설정하세요. 샘플은 검증에만 쓰이고 저장되지 않습니다.",
+          "data": {
+            "name": "카드 이름",
+            "slug": "슬러그",
+            "brand": "카드사",
+            "product": "상품명",
+            "card_ref": "카드 식별",
+            "card_kind": "카드 종류",
+            "holder": "본인/가족",
+            "group": "한도 공유 그룹",
+            "template_id": "SMS 템플릿",
+            "template": "직접 템플릿 (정규식)",
+            "detect_keywords": "탐지 문구",
+            "exclude_keywords": "제외 문구",
+            "billing_day": "결제일",
+            "reset_basis": "한도 리셋 기준",
+            "transit_type": "후불교통 종류",
+            "registered_month": "최초 발급월",
+            "plan_day": "Plan Day 2배 할인",
+            "sample": "샘플 SMS"
+          },
+          "data_description": {
+            "slug": "entity_id 접두사로 쓰는 ASCII 슬러그입니다 (예 shinhan_0330).",
+            "card_ref": "메시지에서 카드를 찾는 값입니다. 뒷 4자리(0330) 또는 마스킹(1*3*, the Green)을 씁니다.",
+            "group": "가족카드처럼 한도·실적을 함께 쓰려면 같은 그룹 이름을 입력하세요. 그룹의 첫 카드 규칙을 사용합니다.",
+            "template": "명명그룹 정규식. amount·merchant 그룹이 필요합니다. 비우면 프리셋을 사용합니다.",
+            "detect_keywords": "모두 포함해야 카드 사용내역으로 인식합니다 (쉼표 구분).",
+            "exclude_keywords": "포함되면 무시합니다. 스미싱 URL·국제발신 차단에 쓰세요.",
+            "billing_day": "결제일 주기를 쓰면 이 날짜를 기준으로 한도를 리셋합니다.",
+            "registered_month": "입력하면 첫 달은 40만원 구간 한도를 적용합니다 (YYYY-MM).",
+            "sample": "선택한 템플릿으로 파싱되는지 검증하는 샘플입니다."
+          }
+        },
+        "advanced": {
+          "title": "한도·영역·제외 규칙",
+          "description": "서비스별 한도(tiers), 영역(services), 실적/할인 제외 규칙(exclusions), 가맹점 키워드(category_overrides)를 JSON으로 수정합니다.",
+          "data": {
+            "advanced": "고급 설정 (JSON)"
+          }
+        },
+        "reconfigure": {
+          "title": "카드 설정 변경",
+          "description": "카드 정보와 한도·영역·제외 규칙을 수정합니다. 슬러그는 바꿀 수 없습니다.",
+          "data": {
+            "name": "카드 이름",
+            "slug": "슬러그",
+            "brand": "카드사",
+            "product": "상품명",
+            "card_ref": "카드 식별",
+            "card_kind": "카드 종류",
+            "holder": "본인/가족",
+            "group": "한도 공유 그룹",
+            "template_id": "SMS 템플릿",
+            "template": "직접 템플릿 (정규식)",
+            "detect_keywords": "탐지 문구",
+            "exclude_keywords": "제외 문구",
+            "billing_day": "결제일",
+            "reset_basis": "한도 리셋 기준",
+            "transit_type": "후불교통 종류",
+            "registered_month": "최초 발급월",
+            "plan_day": "Plan Day 2배 할인",
+            "sample": "샘플 SMS",
+            "advanced": "고급 설정 (JSON)"
+          }
+        }
+      },
+      "error": {
+        "invalid_slug": "슬러그는 영문 소문자로 시작하고 영문·숫자·밑줄 3~41자여야 합니다.",
+        "duplicate_slug": "이미 사용 중인 슬러그입니다.",
+        "invalid_template": "정규식이 올바르지 않거나 amount·merchant 그룹이 없습니다.",
+        "invalid_sample": "샘플을 템플릿으로 파싱하지 못했습니다. 템플릿/샘플을 확인하세요.",
+        "missing_keywords": "탐지 문구를 하나 이상 입력하세요.",
+        "invalid_json": "JSON 형식이 올바르지 않습니다."
+      },
+      "abort": {
+        "reconfigure_successful": "카드 설정을 변경했습니다."
+      }
+    }
+  },
+  "selector": {
+    "reset_basis": {
+      "options": {
+        "calendar": "달력월 (1일~말일)",
+        "statement": "결제일 주기"
+      }
+    },
+    "transit_type": {
+      "options": {
+        "mobile": "모바일 후불교통 (전월 반영)",
+        "physical": "실물 후불교통 (전전월 반영)",
+        "none": "후불교통 없음"
+      }
+    }
+  }
+}

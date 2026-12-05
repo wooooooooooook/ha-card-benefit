@@ -1,0 +1,131 @@
+{
+  "title": "Card Benefit",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Card Benefit",
+        "description": "Pick the HA Companion last notification sensor and the messaging app packages whose notifications are parsed.",
+        "data": {
+          "source_entity": "Last notification sensor",
+          "package_allowlist": "Messaging app packages",
+          "detailed_sensors": "Per-area sensors"
+        },
+        "data_description": {
+          "source_entity": "The sensor.*_last_notification entity created by HA Companion.",
+          "package_allowlist": "Only notifications from these packages are parsed (comma separated, empty means all), e.g. com.samsung.android.messaging.",
+          "detailed_sensors": "Also create the per-area spendable sensors (default is per-service only)."
+        }
+      }
+    },
+    "error": {
+      "entity_not_found": "The sensor entity was not found."
+    },
+    "abort": {
+      "already_configured": "This notification sensor is already configured."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Card Benefit options",
+        "description": "Change retention, sensor detail and the notification package filter.",
+        "data": {
+          "keep_days": "Retention (days)",
+          "max_transactions": "Maximum transactions per card",
+          "detailed_sensors": "Per-area sensors",
+          "package_allowlist": "Messaging app packages"
+        }
+      }
+    }
+  },
+  "config_subentries": {
+    "card": {
+      "title": "Card",
+      "entry_type": "Card",
+      "step": {
+        "user": {
+          "title": "Add a card",
+          "description": "Configure the card, its detection keywords and its SMS template. The sample is only used for validation.",
+          "data": {
+            "name": "Card name",
+            "slug": "Slug",
+            "brand": "Issuer",
+            "product": "Product",
+            "card_ref": "Card identifier",
+            "card_kind": "Card kind",
+            "holder": "Owner or family",
+            "group": "Shared limit group",
+            "template_id": "SMS template",
+            "template": "Custom template (regex)",
+            "detect_keywords": "Detection keywords",
+            "exclude_keywords": "Exclusion keywords",
+            "billing_day": "Billing day",
+            "reset_basis": "Limit reset basis",
+            "transit_type": "Transit card type",
+            "registered_month": "First issued month",
+            "plan_day": "Plan Day double discount",
+            "sample": "Sample SMS"
+          }
+        },
+        "advanced": {
+          "title": "Limits, areas and exclusions",
+          "description": "Edit the per-service limits, areas, spend/discount exclusions and merchant keyword overrides as JSON.",
+          "data": {
+            "advanced": "Advanced settings (JSON)"
+          }
+        },
+        "reconfigure": {
+          "title": "Edit the card",
+          "description": "Change the card and its limits, areas and exclusions. The slug cannot change.",
+          "data": {
+            "name": "Card name",
+            "slug": "Slug",
+            "brand": "Issuer",
+            "product": "Product",
+            "card_ref": "Card identifier",
+            "card_kind": "Card kind",
+            "holder": "Owner or family",
+            "group": "Shared limit group",
+            "template_id": "SMS template",
+            "template": "Custom template (regex)",
+            "detect_keywords": "Detection keywords",
+            "exclude_keywords": "Exclusion keywords",
+            "billing_day": "Billing day",
+            "reset_basis": "Limit reset basis",
+            "transit_type": "Transit card type",
+            "registered_month": "First issued month",
+            "plan_day": "Plan Day double discount",
+            "sample": "Sample SMS",
+            "advanced": "Advanced settings (JSON)"
+          }
+        }
+      },
+      "error": {
+        "invalid_slug": "The slug starts with a lowercase letter and uses 3-41 letters, digits or underscores.",
+        "duplicate_slug": "The slug is already used by another card.",
+        "invalid_template": "The regex is invalid or misses the amount/merchant groups.",
+        "invalid_sample": "The sample does not parse with the template.",
+        "missing_keywords": "Enter at least one detection keyword.",
+        "invalid_json": "The JSON is invalid."
+      },
+      "abort": {
+        "reconfigure_successful": "The card was updated."
+      }
+    }
+  },
+  "selector": {
+    "reset_basis": {
+      "options": {
+        "calendar": "Calendar month",
+        "statement": "Billing cycle"
+      }
+    },
+    "transit_type": {
+      "options": {
+        "mobile": "Mobile transit (previous month)",
+        "physical": "Physical transit (two months ago)",
+        "none": "No transit card"
+      }
+    }
+  }
+}

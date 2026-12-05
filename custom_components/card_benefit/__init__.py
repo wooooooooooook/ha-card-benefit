@@ -1,0 +1,704 @@
+"""The Card Benefit integration.
+
+The integration listens to the Home Assistant Companion "last notification"
+sensor, parses Korean card usage messages, keeps a ledger, and recomputes every
+benefit rule so sensors show how much can still be spent per benefit area.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+from collections.abc import Callable, Iterable
+from datetime import date, datetime, time, timedelta
+from typing import Any
+
+import voluptuous as vol
+
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import Event, HomeAssistant, ServiceCall, SupportsResponse, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers.event import (
+    async_track_state_change_event,
+    async_track_time_change,
+)
+from homeassistant.util import dt as dt_util
+
+from . import categories, engine, parser, periods
+from .const import (
+    CONF_DETAILED_SENSORS,
+    CONF_KEEP_DAYS,
+    CONF_MAX_TRANSACTIONS,
+    CONF_PACKAGE_ALLOWLIST,
+    CONF_SOURCE_ENTITY,
+    DEFAULT_KEEP_DAYS,
+    DEFAULT_MAX_TRANSACTIONS,
+    DOMAIN,
+    EVENT_LIMIT_REACHED,
+    EVENT_TRANSACTION,
+    PLATFORMS,
+    SUBENTRY_TYPE_CARD,
+)
+from .models import CHANNEL_OFFLINE, CardProfile, Transaction
+from .profile import build_profile, matches_card
+from .storage import CardBenefitStore, fingerprint
+
+_LOGGER = logging.getLogger(__name__)
+
+CARD_SCHEMA = vol.Schema({vol.Required("card"): cv.string})
+
+PARSE_MESSAGE_SCHEMA = CARD_SCHEMA.extend(
+    {
+        vol.Required("message"): cv.string,
+        vol.Optional("posted_at"): cv.datetime,
+        vol.Optional("save", default=True): cv.boolean,
+    }
+)
+
+TAG_TRANSACTION_SCHEMA = CARD_SCHEMA.extend(
+    {
+        vol.Required("transaction_id"): cv.string,
+        vol.Required("tags"): vol.All(cv.ensure_list, [cv.string]),
+    }
+)
+
+REMOVE_TRANSACTION_SCHEMA = CARD_SCHEMA.extend(
+    {vol.Required("transaction_id"): cv.string}
+)
+
+ADJUST_SPEND_SCHEMA = CARD_SCHEMA.extend(
+    {
+        vol.Required("amount"): vol.Coerce(float),
+        vol.Optional("month"): cv.string,
+        vol.Optional("reason"): cv.string,
+    }
+)
+
+QUOTE_SCHEMA = CARD_SCHEMA.extend(
+    {
+        vol.Required("amount"): vol.Coerce(float),
+        vol.Required("merchant"): cv.string,
+        vol.Optional("at"): cv.datetime,
+        vol.Optional("channel", default="offline"): vol.In(
+            ["offline", "app", "smart_order", "inapp", "auto_pay"]
+        ),
+    }
+)
+
+TEST_TEMPLATE_SCHEMA = vol.Schema(
+    {
+        vol.Optional("card"): cv.string,
+        vol.Required("message"): cv.string,
+        vol.Optional("template"): cv.string,
+    }
+)
+
+
+def _transaction_id(
+    slug: str, parsed: parser.ParsedMessage, occurred_at: datetime
+) -> str:
+    """Return a deterministic id so repeated notifications do not duplicate."""
+    payload = "|".join(
+        [
+            slug,
+            occurred_at.isoformat(),
+            str(parsed.amount),
+            parsed.merchant or "",
+            parsed.raw,
+        ]
+    )
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+def _parse_month(value: str | None) -> date | None:
+    """Parse a ``YYYY-MM`` month into its first day."""
+    if not value:
+        return None
+    match = value.strip()[:7]
+    try:
+        year, month = match.split("-", 1)
+        return date(int(year), int(month), 1)
+    except (TypeError, ValueError):
+        return None
+
+
+class CardBenefitRuntime:
+    """Runtime state shared by the entities and the services."""
+
+    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+        self.hass = hass
+        self.entry = entry
+        self.store = CardBenefitStore(hass, entry.entry_id)
+        self.profiles: dict[str, CardProfile] = {}
+        self.states: dict[str, engine.CardState] = {}
+        self.unparsed: dict[str, int] = {}
+        self.last_errors: dict[str, str] = {}
+        self._listeners: list[Callable[[], None]] = []
+        self._unsubs: list[Callable[[], None]] = []
+        self._limit_flags: dict[str, bool] = {}
+
+    async def async_setup(self) -> None:
+        """Load the ledger and start listening for notifications."""
+        await self.store.async_load()
+        self.profiles = {
+            str(subentry.data["slug"]): build_profile(subentry)
+            for subentry in self.entry.subentries.values()
+            if subentry.subentry_type == SUBENTRY_TYPE_CARD
+        }
+
+        self.async_recompute(notify=False)
+
+        source = self._option(CONF_SOURCE_ENTITY)
+        if isinstance(source, str) and source:
+            self._unsubs.append(
+                async_track_state_change_event(
+                    self.hass, [source], self._async_source_changed
+                )
+            )
+        else:
+            _LOGGER.warning(
+                "No notification sensor configured for %s; only services are active",
+                self.entry.title,
+            )
+
+        self._unsubs.append(
+            async_track_time_change(
+                self.hass, self._async_midnight, hour=0, minute=0, second=30
+            )
+        )
+
+    @callback
+    def async_shutdown(self) -> None:
+        """Stop listening for changes."""
+        for unsub in self._unsubs:
+            unsub()
+        self._unsubs.clear()
+
+    def _option(self, key: str) -> Any:
+        """Return a config option, falling back to the entry data."""
+        if key in self.entry.options:
+            return self.entry.options[key]
+        return self.entry.data.get(key)
+
+    @property
+    def keep_days(self) -> int:
+        """Return how many days of transactions are kept."""
+        value = self._option(CONF_KEEP_DAYS)
+        return int(value) if isinstance(value, (int, float)) else DEFAULT_KEEP_DAYS
+
+    @property
+    def max_transactions(self) -> int:
+        """Return the maximum number of transactions kept per card."""
+        value = self._option(CONF_MAX_TRANSACTIONS)
+        return (
+            int(value)
+            if isinstance(value, (int, float))
+            else DEFAULT_MAX_TRANSACTIONS
+        )
+
+    @property
+    def allowlist(self) -> set[str] | None:
+        """Return the allowed notification packages, if configured."""
+        value = self._option(CONF_PACKAGE_ALLOWLIST)
+        if not value:
+            return None
+        if isinstance(value, str):
+            return {item.strip() for item in value.split(",") if item.strip()}
+        return {str(item) for item in value}
+
+    @property
+    def detailed_sensors(self) -> bool:
+        """Return whether per-area sensors should be created."""
+        return bool(self._option(CONF_DETAILED_SENSORS))
+
+    def group_members(self, profile: CardProfile) -> list[str]:
+        """Return the cards sharing limits with the given card."""
+        if not profile.group:
+            return [profile.slug]
+        members = [
+            slug
+            for slug, item in self.profiles.items()
+            if item.group == profile.group
+        ]
+        return sorted(members) or [profile.slug]
+
+    def primary_slug(self, slug: str) -> str:
+        """Return the card whose rules are used for a shared limit group."""
+        profile = self.profiles.get(slug)
+        if profile is None:
+            return slug
+        return min(self.group_members(profile))
+
+    def state(self, slug: str) -> engine.CardState | None:
+        """Return the evaluated state of a card."""
+        return self.states.get(self.primary_slug(slug))
+
+    def ledger(self, slug: str) -> list[Transaction]:
+        """Return the transactions of a card."""
+        return self.store.transactions(slug)
+
+    def _write_ledger(self, slug: str, transactions: list[Transaction]) -> None:
+        """Trim and store the transactions of a card."""
+        cutoff = dt_util.utcnow() - timedelta(days=self.keep_days)
+        kept = [
+            transaction
+            for transaction in transactions
+            if transaction.occurred_at >= cutoff
+        ]
+        self.store.set_transactions(slug, kept[-self.max_transactions :])
+
+    @callback
+    def async_add_listener(self, update_callback: Callable[[], None]) -> Callable[[], None]:
+        """Register an entity update callback."""
+        self._listeners.append(update_callback)
+
+        @callback
+        def remove_listener() -> None:
+            if update_callback in self._listeners:
+                self._listeners.remove(update_callback)
+
+        return remove_listener
+
+    @callback
+    def async_recompute(self, *, notify: bool = True) -> None:
+        """Recompute every benefit rule from the stored ledger."""
+        now = dt_util.utcnow()
+        reached: list[dict[str, Any]] = []
+
+        for slug, profile in self.profiles.items():
+            if self.primary_slug(slug) != slug:
+                continue
+
+            members = self.group_members(profile)
+            transactions = self.store.transactions(slug)
+            if len(members) > 1:
+                # Family cards share the limits, so the combined ledger is
+                # evaluated for the primary card as well.
+                transactions = [
+                    transaction
+                    for member in members
+                    for transaction in self.store.transactions(member)
+                ]
+
+            try:
+                state = engine.evaluate(profile, transactions, now)
+            except Exception:  # noqa: BLE001 - never break the recorder
+                _LOGGER.exception("Failed to evaluate benefits for %s", slug)
+                continue
+
+            self.states[slug] = state
+            reached.extend(self._limit_events(slug, state))
+
+        if notify:
+            for listener in list(self._listeners):
+                listener()
+
+        for payload in reached:
+            self.hass.bus.async_fire(EVENT_LIMIT_REACHED, payload)
+
+    def _limit_events(
+        self, slug: str, state: engine.CardState
+    ) -> list[dict[str, Any]]:
+        """Return limit-reached events for services that just ran out."""
+        events: list[dict[str, Any]] = []
+        for service_id, service_state in state.services.items():
+            key = f"{slug}:{service_id}"
+            is_reached = service_state.limit > 0 and service_state.remaining <= 0
+            if is_reached and not self._limit_flags.get(key):
+                self._limit_flags[key] = True
+                events.append(
+                    {
+                        "card": slug,
+                        "service": service_id,
+                        "service_name": service_state.name,
+                        "limit": service_state.limit,
+                        "month_key": state.month_key,
+                    }
+                )
+            elif not is_reached:
+                self._limit_flags[key] = False
+        return events
+
+    @callback
+    def _async_source_changed(self, event: Event) -> None:
+        """Handle a new companion notification."""
+        new_state = event.data.get("new_state")
+        if new_state is None:
+            return
+
+        allowlist = self.allowlist
+        package = new_state.attributes.get("package")
+        if allowlist and package and package not in allowlist:
+            return
+
+        message = (
+            new_state.attributes.get("android.text")
+            or new_state.attributes.get("android.bigText")
+            or new_state.state
+            or ""
+        )
+        title = new_state.attributes.get("android.title") or ""
+        post_time = new_state.attributes.get("post_time")
+        if not post_time:
+            post_time = new_state.last_updated.isoformat()
+
+        self.hass.async_create_task(
+            self.async_handle_notification(message, title=title, post_time=post_time)
+        )
+
+    async def _async_midnight(self, now: datetime) -> None:
+        """Recompute at midnight so month and Plan Day roll over."""
+        self.async_recompute()
+        self.store.async_save()
+
+    async def async_handle_notification(
+        self, message: str, *, title: str = "", post_time: str | None = None
+    ) -> bool:
+        """Parse a notification and store the resulting transactions."""
+        if not message:
+            return False
+
+        value = fingerprint(post_time, title, message)
+        if self.store.has_fingerprint(value):
+            return False
+        self.store.add_fingerprint(value)
+
+        posted_at = dt_util.parse_datetime(post_time) if post_time else None
+        if posted_at is None:
+            posted_at = dt_util.utcnow()
+        elif posted_at.tzinfo is None:
+            posted_at = posted_at.replace(tzinfo=dt_util.UTC)
+
+        handled = False
+        for slug, profile in self.profiles.items():
+            if not matches_card(profile, message):
+                continue
+            handled = True
+            await self._async_parse_and_store(slug, message, posted_at)
+
+        self.store.async_save()
+        return handled
+
+    async def _async_parse_and_store(
+        self,
+        slug: str,
+        message: str,
+        posted_at: datetime,
+        *,
+        save: bool = True,
+    ) -> parser.ParsedMessage:
+        """Parse a message for one card and append the transaction."""
+        profile = self.profiles[slug]
+        parsed = parser.parse_message(
+            message,
+            template_id=profile.template_id,
+            template=profile.template,
+            overrides=profile.category_overrides,
+            posted_at=posted_at,
+            tz=profile.timezone or dt_util.DEFAULT_TIME_ZONE,
+        )
+
+        if not parsed.matched:
+            return parsed
+
+        if parsed.error is not None:
+            self.unparsed[slug] = self.unparsed.get(slug, 0) + 1
+            self.last_errors[slug] = f"{parsed.error}: {message[:160]}"
+            self.async_recompute()
+            return parsed
+
+        occurred_at = parsed.occurred_at or posted_at
+        transaction = Transaction(
+            id=_transaction_id(slug, parsed, occurred_at),
+            occurred_at=occurred_at,
+            amount=parsed.amount,
+            merchant=parsed.merchant or "",
+            card_slug=slug,
+            brand=parsed.brand,
+            card_ref=parsed.card_ref,
+            kind=parsed.kind,
+            installment_months=parsed.installment_months,
+            currency=parsed.currency,
+            foreign=parsed.foreign,
+            cancelled=parsed.cancelled,
+            is_cancellation=parsed.cancelled,
+            cumulative=parsed.cumulative,
+            categories=parsed.categories,
+            raw=parsed.raw,
+        )
+
+        if save:
+            transactions = self.store.transactions(slug)
+            if all(item.id != transaction.id for item in transactions):
+                transactions.append(transaction)
+                self._write_ledger(slug, transactions)
+                self.async_recompute()
+                self.store.async_save()
+                self.hass.bus.async_fire(
+                    EVENT_TRANSACTION,
+                    {"card": slug, "transaction": transaction.to_dict()},
+                )
+
+        return parsed
+
+    async def async_parse_message(
+        self,
+        slug: str,
+        message: str,
+        *,
+        posted_at: datetime | None = None,
+        save: bool = True,
+    ) -> parser.ParsedMessage:
+        """Parse and optionally store a message, used by the services."""
+        return await self._async_parse_and_store(
+            slug, message, posted_at or dt_util.utcnow(), save=save
+        )
+
+    async def async_remove_transaction(self, slug: str, transaction_id: str) -> bool:
+        """Remove a transaction from the ledger."""
+        transactions = self.store.transactions(slug)
+        remaining = [item for item in transactions if item.id != transaction_id]
+        if len(remaining) == len(transactions):
+            return False
+        self.store.set_transactions(slug, remaining)
+        self.async_recompute()
+        self.store.async_save()
+        return True
+
+    async def async_tag_transaction(
+        self, slug: str, transaction_id: str, tags: Iterable[str]
+    ) -> bool:
+        """Tag a transaction (channel, interest-free, promotion, ...)."""
+        transactions = self.store.transactions(slug)
+        for transaction in transactions:
+            if transaction.id == transaction_id:
+                transaction.tags.update(str(tag) for tag in tags)
+                self.store.set_transactions(slug, transactions)
+                self.async_recompute()
+                self.store.async_save()
+                return True
+        return False
+
+    async def async_adjust_spend(
+        self, slug: str, amount: float, month: str | None = None, reason: str | None = None
+    ) -> Transaction:
+        """Add a manual previous-month spend correction.
+
+        Transit card usage and spend before the integration existed are not
+        visible in SMS messages, so they can be added here. Correction entries
+        are kept in the ledger and never earn a discount.
+        """
+        start = _parse_month(month) if month else None
+        if start is None:
+            start = periods.previous_month_bounds(
+                dt_util.utcnow(), dt_util.DEFAULT_TIME_ZONE
+            )[0]
+
+        occurred_at = datetime.combine(
+            start.replace(day=15), time(hour=12), tzinfo=dt_util.DEFAULT_TIME_ZONE
+        )
+        transaction = Transaction(
+            id=f"adjustment-{slug}-{start.isoformat()}-{amount}-{reason or ''}",
+            occurred_at=occurred_at,
+            amount=float(amount),
+            merchant=reason or "수동 실적 보정",
+            card_slug=slug,
+            tags={"adjustment"},
+            manual=True,
+        )
+
+        transactions = self.store.transactions(slug)
+        transactions.append(transaction)
+        self._write_ledger(slug, transactions)
+        self.async_recompute()
+        self.store.async_save()
+        return transaction
+
+    def async_quote(self, slug: str, amount: float, merchant: str, **kwargs: Any) -> dict[str, Any]:
+        """Quote a hypothetical purchase against the current limits."""
+        profile = self.profiles[slug]
+        channel = kwargs.get("channel") or "offline"
+        at = kwargs.get("at") or dt_util.utcnow()
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=dt_util.UTC)
+
+        member_slugs = self.group_members(profile)
+        ledger: list[Transaction] = []
+        for member in member_slugs:
+            ledger.extend(self.store.transactions(member))
+
+        tags = set() if channel == CHANNEL_OFFLINE else {channel}
+        candidate = Transaction(
+            id=f"quote-{slug}",
+            occurred_at=at,
+            amount=float(amount),
+            merchant=merchant,
+            card_slug=slug,
+            categories=categories.resolve(merchant, profile.category_overrides),
+            tags=tags,
+            raw="",
+        )
+
+        return engine.quote(
+            profile,
+            ledger if len(member_slugs) > 1 else self.store.transactions(slug),
+            candidate,
+            dt_util.utcnow(),
+            group_transactions=ledger if len(member_slugs) > 1 else None,
+        )
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Set up a card benefit config entry."""
+    runtime = CardBenefitRuntime(hass, entry)
+    await runtime.async_setup()
+    await async_setup_services(hass)
+
+    entry.runtime_data = runtime
+    entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    return True
+
+
+async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Unload a card benefit config entry."""
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if unloaded:
+        runtime: CardBenefitRuntime | None = getattr(entry, "runtime_data", None)
+        if runtime is not None:
+            runtime.async_shutdown()
+    return unloaded
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove the stored ledger of a deleted config entry."""
+    await CardBenefitStore(hass, entry.entry_id).async_remove()
+
+
+async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Reload the integration when options or a card subentry change."""
+    await hass.config_entries.async_reload(entry.entry_id)
+
+
+def _resolve(hass: HomeAssistant, card: str) -> CardBenefitRuntime:
+    """Return the runtime that owns a card slug."""
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        runtime = getattr(entry, "runtime_data", None)
+        if runtime is not None and card in runtime.profiles:
+            return runtime
+    raise HomeAssistantError(f"Unknown card: {card}")
+
+
+async def async_setup_services(hass: HomeAssistant) -> None:
+    """Register the integration services once."""
+    if hass.services.has_service(DOMAIN, "parse_message"):
+        return
+
+    async def _parse_message(call: ServiceCall) -> dict[str, Any]:
+        runtime = _resolve(hass, call.data["card"])
+        posted_at = call.data.get("posted_at")
+        parsed = await runtime.async_parse_message(
+            call.data["card"],
+            call.data["message"],
+            posted_at=posted_at,
+            save=call.data.get("save", True),
+        )
+        return {"saved": parsed.ok, **parsed.as_dict()}
+
+    async def _tag_transaction(call: ServiceCall) -> None:
+        runtime = _resolve(hass, call.data["card"])
+        if not await runtime.async_tag_transaction(
+            call.data["card"], call.data["transaction_id"], call.data["tags"]
+        ):
+            raise HomeAssistantError("Transaction not found")
+
+    async def _remove_transaction(call: ServiceCall) -> None:
+        runtime = _resolve(hass, call.data["card"])
+        if not await runtime.async_remove_transaction(
+            call.data["card"], call.data["transaction_id"]
+        ):
+            raise HomeAssistantError("Transaction not found")
+
+    async def _adjust_spend(call: ServiceCall) -> None:
+        runtime = _resolve(hass, call.data["card"])
+        await runtime.async_adjust_spend(
+            call.data["card"],
+            call.data["amount"],
+            call.data.get("month"),
+            call.data.get("reason"),
+        )
+
+    async def _quote(call: ServiceCall) -> dict[str, Any]:
+        runtime = _resolve(hass, call.data["card"])
+        return runtime.async_quote(
+            call.data["card"],
+            call.data["amount"],
+            call.data["merchant"],
+            channel=call.data.get("channel"),
+            at=call.data.get("at"),
+        )
+
+    async def _test_template(call: ServiceCall) -> dict[str, Any]:
+        template = call.data.get("template")
+        card = call.data.get("card")
+        if template:
+            validation = parser.validate_template(template)
+        else:
+            validation = {"valid": True, "error": None, "groups": []}
+
+        if card:
+            runtime = _resolve(hass, card)
+            profile = runtime.profiles[card]
+            result = parser.parse_message(
+                call.data["message"],
+                template=template,
+                template_id=profile.template_id,
+                overrides=profile.category_overrides,
+                posted_at=dt_util.utcnow(),
+                tz=dt_util.DEFAULT_TIME_ZONE,
+            )
+        else:
+            result = parser.parse_message(
+                call.data["message"],
+                template=template,
+                posted_at=dt_util.utcnow(),
+                tz=dt_util.DEFAULT_TIME_ZONE,
+            )
+
+        return {"template": validation, "parsed": result.as_dict()}
+
+    hass.services.async_register(
+        DOMAIN,
+        "parse_message",
+        _parse_message,
+        schema=PARSE_MESSAGE_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN, "tag_transaction", _tag_transaction, schema=TAG_TRANSACTION_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "remove_transaction",
+        _remove_transaction,
+        schema=REMOVE_TRANSACTION_SCHEMA,
+    )
+    hass.services.async_register(
+        DOMAIN, "adjust_spend", _adjust_spend, schema=ADJUST_SPEND_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "quote",
+        _quote,
+        schema=QUOTE_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "test_template",
+        _test_template,
+        schema=TEST_TEMPLATE_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )

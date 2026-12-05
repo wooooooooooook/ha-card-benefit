@@ -1,0 +1,19 @@
+# Local environments
+.venv/
+.venv-linux/
+venv/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Test tooling
+.test-overrides.txt
+.wsl-install*.log
+
+# OS
+.DS_Store
+Thumbs.db
