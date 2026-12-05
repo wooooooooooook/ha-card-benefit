@@ -244,6 +244,60 @@ class CardBenefitRuntime:
         """Return the transactions of a card."""
         return self.store.transactions(slug)
 
+    def _period(self, profile: CardProfile) -> periods.Period:
+        """Return the current benefit period in card time."""
+        tz = profile.timezone or dt_util.DEFAULT_TIME_ZONE
+        return periods.current_period(
+            dt_util.utcnow(),
+            tz,
+            reset_basis=profile.reset_basis,
+            billing_day=profile.billing_day,
+        )
+
+    def _service_usage(self, slug: str) -> dict[str, float]:
+        """Return the manual usage offsets of a card's current period."""
+        profile = self.profiles[slug]
+        return self.store.usage(slug, self._period(profile).key)
+
+    def _group_usage(self, profile: CardProfile) -> dict[str, float]:
+        """Return the combined manual usage offsets of a card group."""
+        usage: dict[str, float] = {}
+        for member in self.group_members(profile):
+            for service_id, amount in self._service_usage(member).items():
+                usage[service_id] = usage.get(service_id, 0.0) + amount
+        return usage
+
+    async def async_set_service_usage(
+        self, slug: str, service_id: str, amount: float
+    ) -> None:
+        """Correct the used limit of a service with the actual amount.
+
+        The value is the total used amount including detected transactions.
+        It is stored as an offset so later transactions keep accumulating
+        and the displayed value grows with them.
+        """
+        profile = self.profiles[slug]
+        period = self._period(profile)
+        state = self.states.get(self.primary_slug(slug))
+        detected = 0.0
+        if state is not None:
+            service_state = state.services.get(service_id)
+            if service_state is not None:
+                detected = max(
+                    0.0, service_state.used - service_state.manual_used
+                )
+        offset = max(0.0, float(amount) - detected)
+        self.store.set_usage(slug, period.key, service_id, offset)
+        if len(self.group_members(profile)) > 1:
+            # A number is only created for the group's primary card, so its
+            # value is the whole group's actual total. Clear the other
+            # members' offsets to avoid counting their usage twice.
+            for member in self.group_members(profile):
+                if member != slug:
+                    self.store.set_usage(member, period.key, service_id, 0)
+        self.async_recompute()
+        self.store.async_save()
+
     def _write_ledger(self, slug: str, transactions: list[Transaction]) -> None:
         """Trim and store the transactions of a card."""
         cutoff = dt_util.utcnow() - timedelta(days=self.keep_days)
@@ -288,7 +342,12 @@ class CardBenefitRuntime:
                 ]
 
             try:
-                state = engine.evaluate(profile, transactions, now)
+                state = engine.evaluate(
+                    profile,
+                    transactions,
+                    now,
+                    manual_usage=self._group_usage(profile),
+                )
             except Exception:  # noqa: BLE001 - never break the recorder
                 _LOGGER.exception("Failed to evaluate benefits for %s", slug)
                 continue
@@ -590,6 +649,7 @@ class CardBenefitRuntime:
             candidate,
             dt_util.utcnow(),
             group_transactions=ledger if len(member_slugs) > 1 else None,
+            manual_usage=self._group_usage(profile),
         )
 
 

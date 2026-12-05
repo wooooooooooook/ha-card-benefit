@@ -62,6 +62,25 @@ async def test_store_roundtrip(hass: HomeAssistant):
     assert restored[0].categories
 
 
+async def test_usage_roundtrip(hass: HomeAssistant):
+    """Manual service usage offsets survive a reload."""
+    store = CardBenefitStore(hass, "usage_entry")
+    store.set_usage("shinhan_0330", "2026-12", "time_plan", 3_000)
+    assert store.usage("shinhan_0330", "2026-12") == {"time_plan": 3_000}
+    store.async_save()
+
+    await hass.async_block_till_done()
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(seconds=5))
+    await hass.async_block_till_done()
+
+    loaded = CardBenefitStore(hass, "usage_entry")
+    await loaded.async_load()
+    assert loaded.usage("shinhan_0330", "2026-12") == {"time_plan": 3_000}
+
+    loaded.set_usage("shinhan_0330", "2026-12", "time_plan", 0)
+    assert loaded.usage("shinhan_0330", "2026-12") == {}
+
+
 async def test_fingerprints_are_bounded(hass: HomeAssistant):
     """The fingerprint list never grows without bound."""
     store = CardBenefitStore(hass, "bounded")

@@ -232,6 +232,26 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     benefit = _state(hass, entry, "sensor", "month_benefit")
     assert float(benefit.state) == 870
 
+    # The actual used limit can be entered by hand. The value is the total
+    # including detected transactions, so setting it stores the difference as
+    # an offset and later transactions keep accumulating.
+    usage = _state(hass, entry, "number", "usage_time_plan")
+    assert float(usage.state) == 0
+    await hass.services.async_call(
+        "number",
+        "set_value",
+        {"entity_id": usage.entity_id, "value": 3_000},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    usage = _state(hass, entry, "number", "usage_time_plan")
+    assert float(usage.state) == 3_000
+    remaining = _state(hass, entry, "sensor", "time_plan_remaining")
+    assert float(remaining.state) == 7_000
+    benefit = _state(hass, entry, "sensor", "month_benefit")
+    assert float(benefit.state) == 870
+
 
 async def test_websocket_transaction_edit(hass: HomeAssistant, hass_ws_client):
     """The panel lists a transaction and replaces its tags and category."""

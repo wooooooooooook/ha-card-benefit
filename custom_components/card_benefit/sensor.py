@@ -396,6 +396,8 @@ class ServiceRemainingSensor(CardBenefitEntity):
                 "service_name": service.name,
                 "limit": service.limit,
                 "used": service.used,
+                "manual_used": service.manual_used,
+                "detected_used": max(0.0, service.used - service.manual_used),
                 "spendable": service.spendable,
                 "next_reset": state.period_end.isoformat(),
                 "areas": {

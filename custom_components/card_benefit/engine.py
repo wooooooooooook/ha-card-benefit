@@ -10,7 +10,7 @@ transactions per month make the recompute cheap and always correct.
 from __future__ import annotations
 
 import difflib
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, tzinfo
 from typing import Any
@@ -73,6 +73,7 @@ class ServiceState:
     remaining: float
     spendable: float
     areas: dict[str, AreaState] = field(default_factory=dict)
+    manual_used: float = 0.0
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON serialisable representation."""
@@ -81,6 +82,8 @@ class ServiceState:
             "name": self.name,
             "limit": self.limit,
             "used": self.used,
+            "manual_used": self.manual_used,
+            "detected_used": max(0.0, self.used - self.manual_used),
             "remaining": self.remaining,
             "spendable": self.spendable,
             "areas": {key: area.as_dict() for key, area in self.areas.items()},
@@ -352,6 +355,7 @@ def evaluate(
     now: datetime,
     *,
     group_transactions: Iterable[Transaction] | None = None,
+    manual_usage: Mapping[str, float] | None = None,
 ) -> CardState:
     """Evaluate every benefit rule for the current period."""
     tz = profile.timezone or now.tzinfo
@@ -396,7 +400,16 @@ def evaluate(
     service_limits = {
         service.id: tier.limit_for(service.id) for service in profile.services
     }
-    service_used = {service_id: 0.0 for service_id in service_limits}
+    manual_used = {
+        service_id: max(0.0, float(amount))
+        for service_id, amount in (manual_usage or {}).items()
+    }
+    # A manual offset is usage that happened before the integration saw the
+    # transaction, so it consumes the limit before the parsed transactions.
+    service_used = {
+        service_id: manual_used.get(service_id, 0.0)
+        for service_id in service_limits
+    }
     area_states: dict[tuple[str, str], AreaState] = {}
     for service in profile.services:
         for area in service.areas:
@@ -584,6 +597,7 @@ def evaluate(
             used=used,
             remaining=remaining,
             spendable=0.0,
+            manual_used=manual_used.get(service.id, 0.0),
         )
 
         best_rate = max((area.rate for area in service.areas), default=0.0)
@@ -639,15 +653,23 @@ def quote(
     now: datetime,
     *,
     group_transactions: Iterable[Transaction] | None = None,
+    manual_usage: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Return the expected discount and remaining limits of one purchase."""
     ledger = list(transactions)
-    baseline = evaluate(profile, ledger, now, group_transactions=group_transactions)
+    baseline = evaluate(
+        profile,
+        ledger,
+        now,
+        group_transactions=group_transactions,
+        manual_usage=manual_usage,
+    )
     after = evaluate(
         profile,
         [*ledger, candidate],
         now,
         group_transactions=group_transactions,
+        manual_usage=manual_usage,
     )
 
     matched = None

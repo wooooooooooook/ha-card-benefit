@@ -37,6 +37,7 @@ class CardBenefitStore:
             "version": STORAGE_VERSION,
             "cards": {},
             "fingerprints": [],
+            "usage": {},
         }
 
     async def async_load(self) -> None:
@@ -54,6 +55,10 @@ class CardBenefitStore:
             self.data["fingerprints"] = [str(item) for item in fingerprints][
                 -FINGERPRINT_LIMIT:
             ]
+
+        usage = stored.get("usage")
+        if isinstance(usage, dict):
+            self.data["usage"] = usage
 
     def async_save(self) -> None:
         """Schedule a debounced save of the ledger."""
@@ -84,6 +89,36 @@ class CardBenefitStore:
         """Store the transactions of a card."""
         entry = self.data["cards"].setdefault(slug, {})
         entry["transactions"] = [transaction.to_dict() for transaction in transactions]
+
+    def usage(self, slug: str, period_key: str) -> dict[str, float]:
+        """Return the manual service usage offsets of a period."""
+        raw = self.data["usage"].get(slug)
+        if not isinstance(raw, dict):
+            return {}
+        values = raw.get(period_key)
+        if not isinstance(values, dict):
+            return {}
+
+        usage: dict[str, float] = {}
+        for service_id, amount in values.items():
+            if isinstance(amount, (int, float)):
+                usage[str(service_id)] = float(amount)
+        return usage
+
+    def set_usage(
+        self, slug: str, period_key: str, service_id: str, amount: float
+    ) -> None:
+        """Store a manual service usage offset, keeping recent periods."""
+        slug_usage = self.data["usage"].setdefault(slug, {})
+        values = slug_usage.setdefault(period_key, {})
+        if amount > 0:
+            values[service_id] = float(amount)
+        else:
+            values.pop(service_id, None)
+        if not values:
+            slug_usage.pop(period_key, None)
+        for key in sorted(slug_usage)[:-13]:
+            slug_usage.pop(key, None)
 
     def has_fingerprint(self, value: str) -> bool:
         """Return True when a notification was already processed."""

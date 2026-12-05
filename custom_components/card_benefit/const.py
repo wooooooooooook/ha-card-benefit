@@ -6,9 +6,9 @@ from typing import Final
 
 DOMAIN: Final = "card_benefit"
 NAME: Final = "Card Benefit"
-VERSION: Final = "0.2.0"
+VERSION: Final = "0.3.0"
 
-PLATFORMS: Final = ["sensor", "text"]
+PLATFORMS: Final = ["sensor", "text", "number"]
 
 # Config entry data / options.
 CONF_SOURCE_ENTITY: Final = "source_entity"
