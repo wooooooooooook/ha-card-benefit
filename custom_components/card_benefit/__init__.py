@@ -27,7 +27,7 @@ from homeassistant.helpers.event import (
 )
 from homeassistant.util import dt as dt_util
 
-from . import builder, categories, engine, parser, periods, presets
+from . import builder, categories, engine, parser, periods, presets, ui_data
 from .const import (
     CONF_DETECT_KEYWORDS,
     CONF_DETAILED_SENSORS,
@@ -257,21 +257,11 @@ class CardBenefitRuntime:
 
     def group_members(self, profile: CardProfile) -> list[str]:
         """Return the cards sharing limits with the given card."""
-        if not profile.group:
-            return [profile.slug]
-        members = [
-            slug
-            for slug, item in self.profiles.items()
-            if item.group == profile.group
-        ]
-        return sorted(members) or [profile.slug]
+        return ui_data.group_members(self.profiles, profile.slug)
 
     def primary_slug(self, slug: str) -> str:
         """Return the card whose rules are used for a shared limit group."""
-        profile = self.profiles.get(slug)
-        if profile is None:
-            return slug
-        return min(self.group_members(profile))
+        return ui_data.primary_slug(self.profiles, slug)
 
     def state(self, slug: str) -> engine.CardState | None:
         """Return the evaluated state of a card."""
@@ -1025,8 +1015,9 @@ def _async_setup_websocket(hass: HomeAssistant) -> None:
 @websocket_api.websocket_command({vol.Required("type"): "card_benefit/cards"})
 @websocket_api.async_response
 async def _ws_cards(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
-    """Return the configured cards and the editable labels."""
+    """Return the configured cards, shared groups and editable labels."""
     cards: list[dict[str, Any]] = []
+    groups: list[dict[str, Any]] = []
     labels: dict[str, str] = {
         category: categories.display_name(category)
         for category in categories.CATEGORY_NAMES
@@ -1036,9 +1027,18 @@ async def _ws_cards(hass: HomeAssistant, connection, msg: dict[str, Any]) -> Non
         runtime = getattr(entry, "runtime_data", None)
         if runtime is None:
             continue
+        # One entry per panel screen: a single card or a shared limit group.
+        for screen in ui_data.screen_entries(runtime.profiles):
+            groups.append({**screen, "entry": entry.entry_id})
         for slug, profile in runtime.profiles.items():
             cards.append(
-                {"slug": slug, "name": profile.name, "brand": profile.brand}
+                {
+                    "slug": slug,
+                    "name": profile.name,
+                    "brand": profile.brand,
+                    "group": (profile.group or "").strip(),
+                    "primary": runtime.primary_slug(slug) == slug,
+                }
             )
             for service in profile.services:
                 for area in service.areas:
@@ -1053,6 +1053,7 @@ async def _ws_cards(hass: HomeAssistant, connection, msg: dict[str, Any]) -> Non
         msg["id"],
         {
             "cards": cards,
+            "groups": groups,
             "categories": [
                 {"id": key, "name": value}
                 for key, value in sorted(labels.items())
@@ -1068,18 +1069,30 @@ async def _ws_cards(hass: HomeAssistant, connection, msg: dict[str, Any]) -> Non
 async def _ws_overview(
     hass: HomeAssistant, connection, msg: dict[str, Any]
 ) -> None:
-    """Return the evaluated status of every configured card."""
+    """Return the evaluated status of one screen per card or shared group."""
     cards: list[dict[str, Any]] = []
     for entry in hass.config_entries.async_entries(DOMAIN):
         runtime = getattr(entry, "runtime_data", None)
         if runtime is None:
             continue
         for slug, profile in runtime.profiles.items():
+            # Family cards share one evaluated state, so the group is shown
+            # once, through the card whose rules represent it.
+            if not ui_data.is_primary(runtime.profiles, slug):
+                continue
             state = runtime.state(slug)
             if state is None:
                 continue
             data = state.as_dict()
             members = runtime.group_members(profile)
+            member_rows = [
+                {
+                    "slug": member,
+                    "name": runtime.profiles[member].name,
+                    "ledger_count": len(runtime.ledger(member)),
+                }
+                for member in members
+            ]
             ledger = [
                 transaction
                 for member in members
@@ -1121,13 +1134,21 @@ async def _ws_overview(
                     "slug": slug,
                     "name": profile.name,
                     "brand": profile.brand,
+                    "group": (profile.group or "").strip(),
+                    "shared": len(members) > 1,
+                    "members": member_rows,
                     "ledger_count": len(ledger),
-                    "unparsed": runtime.unparsed.get(slug, 0),
+                    "unparsed": sum(
+                        runtime.unparsed.get(member, 0) for member in members
+                    ),
                 }
             )
-            error = runtime.last_errors.get(slug)
-            if error:
-                data["last_error"] = error
+            for member in members:
+                error = runtime.last_errors.get(member)
+                if error:
+                    data["last_error"] = error
+                    data["last_error_card"] = runtime.profiles[member].name
+                    break
             cards.append(data)
     connection.send_result(msg["id"], {"cards": cards})
 
@@ -1142,16 +1163,22 @@ async def _ws_overview(
 async def _ws_transactions(
     hass: HomeAssistant, connection, msg: dict[str, Any]
 ) -> None:
-    """Return the ledger of a card, newest first."""
+    """Return the ledger of a card or its shared group, newest first."""
     try:
         runtime = _resolve(hass, msg["card"])
     except HomeAssistantError as err:
         connection.send_error(msg["id"], "not_found", str(err))
         return
 
+    profile = runtime.profiles[msg["card"]]
+    members = runtime.group_members(profile)
     transactions = sorted(
-        runtime.ledger(msg["card"]),
-        key=lambda transaction: transaction.occurred_at,
+        (
+            transaction
+            for member in members
+            for transaction in runtime.ledger(member)
+        ),
+        key=lambda transaction: (transaction.occurred_at, transaction.id),
         reverse=True,
     )
     try:
@@ -1164,6 +1191,8 @@ async def _ws_transactions(
     items: list[dict[str, Any]] = []
     for transaction in transactions:
         data = transaction.to_dict()
+        owner = runtime.profiles.get(transaction.card_slug, profile)
+        data["card_name"] = owner.name
         benefit = benefits.get(transaction.id)
         data["benefit"] = float(benefit["discount"]) if benefit else 0.0
         data["benefit_base"] = (
@@ -1174,7 +1203,20 @@ async def _ws_transactions(
             data["benefit_area_name"] = benefit.get("area_name")
             data["benefit_service"] = benefit.get("service")
         items.append(data)
-    connection.send_result(msg["id"], {"transactions": items})
+    connection.send_result(
+        msg["id"],
+        {
+            "transactions": items,
+            "shared": len(members) > 1,
+            "members": [
+                {
+                    "slug": member,
+                    "name": runtime.profiles[member].name,
+                }
+                for member in members
+            ],
+        },
+    )
 
 
 @websocket_api.websocket_command(

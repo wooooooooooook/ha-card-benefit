@@ -34,6 +34,27 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
+// Cards that share a 한도 공유 그룹 share one benefit screen. The group is
+// represented by its first card (the backend evaluates the group there), so any
+// member slug is mapped back to that card before loading panel data.
+function groupLeader(groups, slug) {
+  const group = (groups || []).find((item) =>
+    (item.members || []).some((member) => member.slug === slug)
+  );
+  return group ? group.slug : slug;
+}
+
+function groupLabel(group) {
+  if (!group) return "";
+  const members = group.members || [];
+  if (!group.shared) {
+    const only = members[0];
+    return `${only ? only.name : group.slug} (${group.slug})`;
+  }
+  const names = members.map((member) => member.name).join(" + ");
+  return `${group.group || "공유 그룹"} · ${names} (${members.length}장)`;
+}
+
 function formatTime(value) {
   if (!value) return "";
   const date = new Date(value);
@@ -54,6 +75,7 @@ class CardBenefitPanel extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._hass = null;
     this._cards = [];
+    this._groups = [];
     this._categories = [];
     this._transactions = [];
     this._card = "";
@@ -88,10 +110,14 @@ class CardBenefitPanel extends HTMLElement {
     try {
       const data = await this._ws({ type: "card_benefit/cards" });
       this._cards = data.cards || [];
+      this._groups = data.groups || [];
       this._categories = data.categories || [];
-      if (!this._card && this._cards.length) {
-        this._card = this._cards[0].slug;
+      if (!this._card) {
+        this._card = this._groups.length
+          ? this._groups[0].slug
+          : this._cards[0]?.slug || "";
       }
+      this._card = this._leader(this._card);
       await this._loadOverview();
     } catch (err) {
       this._status = `불러오기 실패: ${err.message || err}`;
@@ -99,7 +125,26 @@ class CardBenefitPanel extends HTMLElement {
     }
   }
 
+  _leader(slug) {
+    return groupLeader(this._groups, slug);
+  }
+
+  _group(slug) {
+    const leader = this._leader(slug);
+    return this._groups.find((group) => group.slug === leader) || null;
+  }
+
+  _cardName(slug) {
+    for (const group of this._groups) {
+      const member = (group.members || []).find((item) => item.slug === slug);
+      if (member) return member.name;
+    }
+    const card = this._cards.find((item) => item.slug === slug);
+    return card ? card.name : slug || "";
+  }
+
   async _loadOverview() {
+    this._card = this._leader(this._card);
     if (!this._card) {
       this._overview = [];
       this._overviewStatus = "카드를 먼저 추가하세요.";
@@ -119,12 +164,14 @@ class CardBenefitPanel extends HTMLElement {
   }
 
   _currentOverview() {
+    const leader = this._leader(this._card);
     return (
-      (this._overview || []).find((card) => card.slug === this._card) || null
+      (this._overview || []).find((card) => card.slug === leader) || null
     );
   }
 
   async _loadTransactions() {
+    this._card = this._leader(this._card);
     if (!this._card) {
       this._transactions = [];
       this._selected = null;
@@ -353,6 +400,25 @@ class CardBenefitPanel extends HTMLElement {
     if (!this._hass) return;
     const card = this._currentOverview();
     const options = this._cardOptions();
+    const group = this._group(this._card);
+    const shared = Boolean(group && group.shared);
+    const groupNote = shared
+      ? `<div class="group-banner">
+          <div><strong>한도 공유 그룹 · ${escapeHtml(
+            group.group || ""
+          )}</strong><span>${group.members.length}장이 한도·실적·혜택을 함께 씁니다.</span></div>
+          <div class="group-members">${group.members
+            .map(
+              (member) =>
+                `<span class="group-chip" title="${escapeHtml(
+                  member.slug
+                )}">${escapeHtml(member.name)}${
+                  member.holder ? ` · ${escapeHtml(member.holder)}` : ""
+                }</span>`
+            )
+            .join("")}</div>
+        </div>`
+      : "";
     const benefit = Number(card?.month_benefit || 0);
     const limit = Number(card?.month_benefit_limit || 0);
     const remaining = Number(card?.month_benefit_remaining || 0);
@@ -365,7 +431,11 @@ class CardBenefitPanel extends HTMLElement {
     const assumed = Boolean(card?.previous_month_assumed);
     const last = card?.last_transaction;
     const lastText = last
-      ? `${escapeHtml(last.merchant || "-")} · ${this._won(
+      ? `${
+          shared && last.card_slug
+            ? `${this._cardName(last.card_slug)} · `
+            : ""
+        }${escapeHtml(last.merchant || "-")} · ${this._won(
           last.amount
         )} · ${escapeHtml(formatTime(last.occurred_at))}${
           last.benefit !== undefined
@@ -395,12 +465,16 @@ class CardBenefitPanel extends HTMLElement {
       <style>
         :host {
           display: block;
+          width: 100%;
+          max-width: 100%;
+          min-width: 0;
+          box-sizing: border-box;
           min-height: 100vh;
           background: var(--primary-background-color);
           color: var(--primary-text-color);
           font-family: var(--paper-font-body1_-_font-family, Roboto, sans-serif);
         }
-        .wrap { max-width: 1180px; margin: 0 auto; padding: 24px 16px 64px; }
+        .wrap { box-sizing: border-box; width: 100%; max-width: 1180px; margin: 0 auto; padding: 24px 16px 64px; }
         h1 { font-size: 24px; font-weight: 500; margin: 0 0 4px; }
         .page-head { display: flex; flex-wrap: wrap; gap: 16px; justify-content: space-between; align-items: flex-start; margin-bottom: 16px; }
         .hint { color: var(--secondary-text-color); font-size: 13px; margin: 0; }
@@ -410,13 +484,19 @@ class CardBenefitPanel extends HTMLElement {
           background: var(--card-background-color);
           border: 1px solid var(--divider-color);
           border-radius: 8px; padding: 8px 12px;
+          max-width: 100%;
         }
         button { cursor: pointer; }
         button.primary { background: var(--primary-color); color: var(--text-primary-color); border-color: var(--primary-color); }
-        .tabs { display: flex; gap: 4px; width: fit-content; margin: 0 0 20px; padding: 4px; background: var(--secondary-background-color); border-radius: 8px; }
-        .tabs button { border: 0; background: transparent; padding: 8px 16px; border-radius: 6px; color: var(--secondary-text-color); }
+        .tabs { display: flex; gap: 4px; max-width: 100%; overflow-x: auto; width: fit-content; margin: 0 0 20px; padding: 4px; background: var(--secondary-background-color); border-radius: 8px; }
+        .tabs button { border: 0; background: transparent; padding: 8px 16px; border-radius: 6px; color: var(--secondary-text-color); white-space: nowrap; }
         .tabs button.active { background: var(--card-background-color); color: var(--primary-text-color); box-shadow: 0 1px 2px rgb(0 0 0 / 12%); font-weight: 500; }
         .status { min-height: 20px; color: var(--secondary-text-color); font-size: 13px; margin: 8px 0; }
+        .group-banner { display: flex; flex-wrap: wrap; gap: 10px 16px; justify-content: space-between; align-items: center; margin-top: 14px; padding: 14px 16px; border-radius: 12px; background: var(--card-background-color); border: 1px solid var(--divider-color); border-left: 4px solid var(--primary-color); }
+        .group-banner strong { display: block; font-size: 14px; font-weight: 500; }
+        .group-banner span { display: block; color: var(--secondary-text-color); font-size: 12px; margin-top: 2px; }
+        .group-members { display: flex; flex-wrap: wrap; gap: 6px; }
+        .group-chip { display: inline-block; padding: 4px 9px; border-radius: 999px; background: var(--secondary-background-color); font-size: 12px; white-space: nowrap; }
         .hero { padding: 24px; border-radius: 16px; background: var(--primary-color); color: var(--text-primary-color); box-shadow: 0 2px 8px rgb(0 0 0 / 16%); }
         .hero-top { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: flex-start; }
         .eyebrow { font-size: 13px; opacity: 0.8; margin-bottom: 4px; }
@@ -527,6 +607,7 @@ class CardBenefitPanel extends HTMLElement {
                       : ""
                   }
                 </section>
+                ${groupNote}
                 <div class="stats">
                   <div class="stat"><span>전월 실적</span><strong>${this._won(
                     previous
@@ -554,7 +635,9 @@ class CardBenefitPanel extends HTMLElement {
                 </div>
                 <div class="section-head"><h2>서비스별 한도</h2><span>${escapeHtml(
                   card.brand || ""
-                )} ${escapeHtml(card.name || "")}</span></div>
+                )} ${escapeHtml(card.name || "")}${
+                  shared ? ` · ${group.members.length}장 공유` : ""
+                }</span></div>
                 <div class="services-grid">${serviceCards || '<div class="empty">서비스가 없습니다.</div>'}</div>
                 <div class="last-card"><h2>마지막 거래</h2><p>${escapeHtml(
                   lastText
@@ -566,7 +649,7 @@ class CardBenefitPanel extends HTMLElement {
     const cardSelect = this.shadowRoot.getElementById("card");
     if (cardSelect) {
       cardSelect.addEventListener("change", async (event) => {
-        this._card = event.target.value;
+        this._card = this._leader(event.target.value);
         this._status = "";
         this._selected = null;
         await this._loadOverview();
@@ -635,14 +718,15 @@ class CardBenefitPanel extends HTMLElement {
       return;
     }
 
-    const options = this._cards
-      .map(
-        (card) =>
-          `<option value="${escapeHtml(card.slug)}"${
-            card.slug === this._card ? " selected" : ""
-          }>${escapeHtml(card.name)} (${escapeHtml(card.slug)})</option>`
-      )
-      .join("");
+    const options = this._cardOptions();
+    const group = this._group(this._card);
+    const shared = Boolean(group && group.shared);
+    const cardCell = (tx) =>
+      shared
+        ? `<td>${escapeHtml(
+            tx.card_name || this._cardName(tx.card_slug || this._card)
+          )}</td>`
+        : "";
 
     const rows = this._transactions
       .map((tx) => {
@@ -653,6 +737,7 @@ class CardBenefitPanel extends HTMLElement {
           this._selected && this._selected.id === tx.id ? ' class="selected"' : ""
         }>
           <td>${escapeHtml(formatTime(tx.occurred_at))}</td>
+          ${cardCell(tx)}
           <td>${escapeHtml(tx.merchant)}</td>
           <td class="amount">${Number(tx.amount || 0).toLocaleString("ko-KR")}원</td>
           <td class="amount">${this._won(tx.benefit_base)}</td>
@@ -669,12 +754,16 @@ class CardBenefitPanel extends HTMLElement {
       <style>
         :host {
           display: block;
+          width: 100%;
+          max-width: 100%;
+          min-width: 0;
+          box-sizing: border-box;
           min-height: 100vh;
           background: var(--primary-background-color);
           color: var(--primary-text-color);
           font-family: var(--paper-font-body1_-_font-family, Roboto, sans-serif);
         }
-        .wrap { max-width: 1100px; margin: 0 auto; padding: 24px 16px 64px; }
+        .wrap { box-sizing: border-box; width: 100%; max-width: 1100px; margin: 0 auto; padding: 24px 16px 64px; }
         h1 { font-size: 24px; font-weight: 500; margin: 0 0 16px; }
         .toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 8px; }
         select, button {
@@ -682,15 +771,16 @@ class CardBenefitPanel extends HTMLElement {
           background: var(--card-background-color);
           border: 1px solid var(--divider-color);
           border-radius: 6px; padding: 8px 12px;
+          max-width: 100%;
         }
         button { cursor: pointer; }
         button.primary { background: var(--primary-color); color: var(--text-primary-color); border-color: var(--primary-color); }
-        .tabs { display: flex; gap: 4px; width: fit-content; margin: 0 0 20px; padding: 4px; background: var(--secondary-background-color); border-radius: 8px; }
-        .tabs button { border: 0; background: transparent; padding: 8px 16px; border-radius: 6px; color: var(--secondary-text-color); }
+        .tabs { display: flex; gap: 4px; max-width: 100%; overflow-x: auto; margin: 0 0 20px; padding: 4px; background: var(--secondary-background-color); border-radius: 8px; }
+        .tabs button { border: 0; background: transparent; padding: 8px 16px; border-radius: 6px; color: var(--secondary-text-color); white-space: nowrap; }
         .tabs button.active { background: var(--card-background-color); color: var(--primary-text-color); box-shadow: 0 1px 2px rgb(0 0 0 / 12%); font-weight: 500; }
         .hint { color: var(--secondary-text-color); font-size: 13px; margin: 8px 0 20px; }
         .status { min-height: 20px; color: var(--secondary-text-color); font-size: 13px; margin: 8px 0; }
-        .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; margin-bottom: 4px; }
+        .table-wrap { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; margin-bottom: 4px; }
         table { width: 100%; min-width: 780px; border-collapse: collapse; background: var(--card-background-color); border-radius: 8px; }
         th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--divider-color); font-size: 14px; white-space: nowrap; }
         th { color: var(--secondary-text-color); font-weight: 500; background: var(--secondary-background-color); }
@@ -707,8 +797,10 @@ class CardBenefitPanel extends HTMLElement {
         .field > span { width: 80px; color: var(--secondary-text-color); font-size: 14px; }
         label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
         .actions { display: flex; gap: 8px; margin-top: 16px; }
+        .scroll-hint { display: none; color: var(--secondary-text-color); font-size: 12px; margin: 0 0 6px; }
         @media (max-width: 760px) {
           .wrap { padding: 16px 10px 48px; }
+          .scroll-hint { display: block; }
         }
       </style>
       <div class="wrap">
@@ -718,11 +810,18 @@ class CardBenefitPanel extends HTMLElement {
           <select id="card">${options}</select>
           <button id="refresh">새로고침</button>
         </div>
-        <p class="hint">행을 선택해 채널·태그·카테고리를 바꿉니다. 카테고리를 바꾸면 같은 가맹점 거래에 함께 적용되고, 그 가맹점은 이후 알림에서도 그 카테고리로 분류됩니다.</p>
+        <p class="hint">행을 선택해 채널·태그·카테고리를 바꿉니다. 카테고리를 바꾸면 같은 가맹점 거래에 함께 적용되고, 그 가맹점은 이후 알림에서도 그 카테고리로 분류됩니다.${
+          shared
+            ? " 한도 공유 그룹의 거래는 카드 열에서 어느 카드로 결제했는지 보여줍니다."
+            : ""
+        }</p>
         <div class="status">${escapeHtml(this._status)}</div>
         ${
           this._cards.length
-            ? `<div class="table-wrap"><table><thead><tr><th>일시</th><th>가맹점</th><th class="amount">금액</th><th class="amount">혜택적용금액</th><th class="amount">혜택</th><th>카테고리</th><th>태그</th></tr></thead>
+            ? `<div class="scroll-hint">좌우로 밀어 모든 열을 볼 수 있습니다.</div>
+               <div class="table-wrap"><table><thead><tr><th>일시</th>${
+                 shared ? "<th>카드</th>" : ""
+               }<th>가맹점</th><th class="amount">금액</th><th class="amount">혜택적용금액</th><th class="amount">혜택</th><th>카테고리</th><th>태그</th></tr></thead>
                <tbody>${rows}</tbody></table></div>
                ${rows ? "" : '<div class="empty">저장된 거래가 없습니다. 알림을 받거나 누락 알림을 입력하세요.</div>'}`
             : '<div class="empty">설정된 카드가 없습니다. 통합에서 카드를 먼저 추가하세요.</div>'
@@ -734,7 +833,7 @@ class CardBenefitPanel extends HTMLElement {
     const cardSelect = this.shadowRoot.getElementById("card");
     if (cardSelect) {
       cardSelect.addEventListener("change", async (event) => {
-        this._card = event.target.value;
+        this._card = this._leader(event.target.value);
         this._status = "";
         await this._loadTransactions();
       });
@@ -789,6 +888,8 @@ class CardBenefitPanel extends HTMLElement {
     const channel = this._channel(tx);
     const flags = new Set(this._flags(tx));
     const categories = new Set(tx.categories || []);
+    const cardName = tx.card_name || this._cardName(tx.card_slug || this._card);
+    const shared = Boolean(this._group(this._card)?.shared);
 
     const channelOptions = Object.entries(CHANNEL_LABELS)
       .map(
@@ -820,9 +921,11 @@ class CardBenefitPanel extends HTMLElement {
     return `
       <div class="editor">
         <h2>${escapeHtml(tx.merchant)}</h2>
-        <div class="merchant">${escapeHtml(formatTime(tx.occurred_at))} · ${Number(
-          tx.amount || 0
-        ).toLocaleString("ko-KR")}원 · 혜택 ${this._won(tx.benefit)}</div>
+        <div class="merchant">${shared ? `${escapeHtml(cardName)} · ` : ""}${escapeHtml(
+          formatTime(tx.occurred_at)
+        )} · ${Number(tx.amount || 0).toLocaleString("ko-KR")}원 · 혜택 ${this._won(
+          tx.benefit
+        )}</div>
         <div class="field"><span>채널</span><select id="channel">${channelOptions}</select></div>
         <div class="field"><span>태그</span>${flagInputs}</div>
         <div class="field"><span>카테고리</span>${categoryInputs}</div>
@@ -835,12 +938,21 @@ class CardBenefitPanel extends HTMLElement {
   }
 
   _cardOptions() {
-    return this._cards
+    const groups = this._groups.length
+      ? this._groups
+      : this._cards.map((card) => ({
+          slug: card.slug,
+          group: card.group || "",
+          shared: false,
+          members: [card],
+        }));
+    const selected = this._leader(this._card);
+    return groups
       .map(
-        (card) =>
-          `<option value="${escapeHtml(card.slug)}"${
-            card.slug === this._card ? " selected" : ""
-          }>${escapeHtml(card.name)} (${escapeHtml(card.slug)})</option>`
+        (group) =>
+          `<option value="${escapeHtml(group.slug)}"${
+            group.slug === selected ? " selected" : ""
+          }>${escapeHtml(groupLabel(group))}</option>`
       )
       .join("");
   }
@@ -871,6 +983,7 @@ class CardBenefitPanel extends HTMLElement {
   }
 
   async _loadRules() {
+    this._card = this._leader(this._card);
     if (!this._card) {
       this._rules = null;
       this._rulesStatus = "카드를 먼저 추가하세요.";
@@ -1217,12 +1330,16 @@ class CardBenefitPanel extends HTMLElement {
       <style>
         :host {
           display: block;
+          width: 100%;
+          max-width: 100%;
+          min-width: 0;
+          box-sizing: border-box;
           min-height: 100vh;
           background: var(--primary-background-color);
           color: var(--primary-text-color);
           font-family: var(--paper-font-body1_-_font-family, Roboto, sans-serif);
         }
-        .wrap { max-width: 1180px; margin: 0 auto; padding: 24px 16px 64px; }
+        .wrap { box-sizing: border-box; width: 100%; max-width: 1180px; margin: 0 auto; padding: 24px 16px 64px; }
         h1 { font-size: 24px; font-weight: 500; margin: 0 0 16px; }
         .toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 8px; }
         select, button, input, textarea {
@@ -1239,6 +1356,7 @@ class CardBenefitPanel extends HTMLElement {
         button.danger { color: var(--error-color); }
         button.icon { padding: 4px 9px; border-color: transparent; background: transparent; font-size: 18px; }
         .hint { color: var(--secondary-text-color); font-size: 13px; margin: 8px 0 20px; }
+        .group-hint { padding: 10px 12px; border-radius: 8px; background: var(--secondary-background-color); color: var(--primary-text-color); margin: 0 0 16px; }
         .status { min-height: 20px; color: var(--secondary-text-color); font-size: 13px; margin: 8px 0; }
         .section { background: var(--card-background-color); border-radius: 8px; margin: 16px 0; overflow: hidden; }
         .section summary { cursor: pointer; padding: 14px 16px; font-weight: 500; background: var(--secondary-background-color); }
@@ -1301,6 +1419,15 @@ class CardBenefitPanel extends HTMLElement {
           <button class="primary" id="save-rules">규칙 저장</button>
         </div>
         <p class="hint">전월 실적 구간, 서비스별 한도, 카테고리·채널·시간·횟수, 제외 규칙과 카테고리 보정을 폼에서 바로 수정합니다. 저장하면 즉시 다시 계산됩니다.</p>
+        ${
+          this._group(this._card)?.shared
+            ? `<p class="hint group-hint">한도 공유 그룹·${escapeHtml(
+                this._group(this._card).group || ""
+              )} — ${this._group(this._card).members.length}장이 이 화면의 한도·실적을 함께 씁니다. 규칙은 그룹 대표 카드(${escapeHtml(
+                this._cardName(this._card)
+              )}) 기준으로 저장됩니다.</p>`
+            : ""
+        }
         <div class="status">${escapeHtml(this._rulesStatus)}</div>
         ${
           rules
@@ -1318,7 +1445,7 @@ class CardBenefitPanel extends HTMLElement {
     const card = this.shadowRoot.getElementById("card");
     if (card) {
       card.addEventListener("change", async (event) => {
-        this._card = event.target.value;
+        this._card = this._leader(event.target.value);
         this._rules = null;
         this._rulesStatus = "";
         await this._loadRules();
@@ -1674,7 +1801,7 @@ class CardBenefitPanel extends HTMLElement {
     try {
       await this._ws({
         type: "card_benefit/update_transaction",
-        card: this._card,
+        card: this._selected.card_slug || this._card,
         transaction_id: this._selected.id,
         channel,
         tags,
