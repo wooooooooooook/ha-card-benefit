@@ -6,7 +6,7 @@ from typing import Final
 
 DOMAIN: Final = "card_benefit"
 NAME: Final = "Card Benefit"
-VERSION: Final = "0.1.3"
+VERSION: Final = "0.1.5"
 
 PLATFORMS: Final = ["sensor", "text"]
 
