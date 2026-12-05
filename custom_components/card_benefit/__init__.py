@@ -895,12 +895,36 @@ async def _ws_overview(
             if state is None:
                 continue
             data = state.as_dict()
+            members = runtime.group_members(profile)
+            ledger = [
+                transaction
+                for member in members
+                for transaction in runtime.ledger(member)
+            ]
+            manual_usage = runtime._group_usage(profile)
+            for service_id, service_data in data["services"].items():
+                if service_data.get("manual_discount", 0) <= 0:
+                    continue
+                suggestion = engine.suggest_assignments(
+                    profile,
+                    ledger,
+                    dt_util.utcnow(),
+                    service_id,
+                    service_data["discount"],
+                    manual_usage=manual_usage,
+                )
+                service_data["suggestions"] = suggestion["suggestions"]
+                service_data["suggestion_difference"] = (
+                    suggestion["suggestions"][0]["difference"]
+                    if suggestion["suggestions"]
+                    else suggestion["difference"]
+                )
             data.update(
                 {
                     "slug": slug,
                     "name": profile.name,
                     "brand": profile.brand,
-                    "ledger_count": len(runtime.ledger(slug)),
+                    "ledger_count": len(ledger),
                     "unparsed": runtime.unparsed.get(slug, 0),
                 }
             )

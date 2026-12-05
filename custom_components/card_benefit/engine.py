@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import difflib
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, tzinfo
 from typing import Any
 
@@ -769,4 +769,139 @@ def quote(
             ),
         }
     )
+    return result
+
+
+def suggest_assignments(
+    profile: CardProfile,
+    transactions: Iterable[Transaction],
+    now: datetime,
+    service_id: str,
+    target_discount: float,
+    *,
+    manual_usage: Mapping[str, float] | None = None,
+) -> dict[str, Any]:
+    """Suggest categories for unassigned transactions.
+
+    A manual benefit-limit correction implies the detected discount is
+    short by a certain amount. Test each unassigned transaction against
+    the categories of the service and keep the assignments that add the
+    closest discount, preferring an exact match.
+    """
+    ledger = [transaction for transaction in transactions if transaction.occurred_at]
+    baseline = evaluate(
+        profile,
+        ledger,
+        now,
+        manual_usage=manual_usage,
+    )
+    service = baseline.services.get(service_id)
+    if service is None:
+        return {
+            "target": target_discount,
+            "detected": 0.0,
+            "difference": target_discount,
+            "suggestions": [],
+        }
+
+    detected = service.detected_discount
+    gap = float(target_discount) - detected
+    result: dict[str, Any] = {
+        "target": float(target_discount),
+        "detected": detected,
+        "difference": gap,
+        "suggestions": [],
+    }
+    if gap <= 0:
+        return result
+
+    definition = next(
+        (item for item in profile.services if item.id == service_id), None
+    )
+    if definition is None:
+        return result
+
+    unassigned = {
+        str(item.get("id"))
+        for item in baseline.skipped
+        if item.get("reason") == "영역 미매칭"
+    }
+    by_id = {transaction.id: transaction for transaction in ledger}
+    candidates: dict[tuple[str, str], dict[str, Any]] = {}
+
+    ordered = sorted(
+        unassigned,
+        key=lambda item_id: (
+            by_id[item_id].occurred_at if item_id in by_id else now
+        ),
+        reverse=True,
+    )
+    for transaction_id in ordered[:40]:
+        transaction = by_id.get(transaction_id)
+        if transaction is None:
+            continue
+        for area in definition.areas:
+            if not area.categories:
+                continue
+            for category in area.categories:
+                modified = replace(transaction, categories=(category,))
+                remaining_ledger = [
+                    item for item in ledger if item.id != transaction.id
+                ]
+                after = evaluate(
+                    profile,
+                    [*remaining_ledger, modified],
+                    now,
+                    manual_usage=manual_usage,
+                )
+                after_service = after.services.get(service_id)
+                if after_service is None:
+                    continue
+                delta = after_service.detected_discount - detected
+                if delta <= 0:
+                    continue
+                discount = next(
+                    (
+                        item
+                        for item in after.discounts
+                        if item.get("transaction_id") == transaction.id
+                        and item.get("service") == service_id
+                    ),
+                    None,
+                )
+                if discount is None:
+                    continue
+
+                difference = gap - delta
+                key = (transaction.id, str(discount.get("area")))
+                candidate = {
+                    "transaction_id": transaction.id,
+                    "merchant": transaction.merchant,
+                    "amount": transaction.amount,
+                    "occurred_at": transaction.occurred_at.isoformat(),
+                    "category": category,
+                    "categories": sorted(area.categories),
+                    "area": discount.get("area"),
+                    "area_name": discount.get("area_name"),
+                    "rate": discount.get("rate"),
+                    "expected_discount": delta,
+                    "difference": difference,
+                    "exact": abs(difference) < 0.5,
+                }
+                current = candidates.get(key)
+                if current is None or (
+                    abs(difference), -delta
+                ) < (
+                    abs(current["difference"]), -current["expected_discount"]
+                ):
+                    candidates[key] = candidate
+
+    result["suggestions"] = sorted(
+        candidates.values(),
+        key=lambda item: (
+            0 if item["exact"] else 1,
+            abs(item["difference"]),
+            -item["expected_discount"],
+        ),
+    )[:5]
     return result

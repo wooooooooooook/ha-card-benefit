@@ -237,8 +237,14 @@ class CardBenefitPanel extends HTMLElement {
     const remaining = Number(service.remaining || 0);
     const manualBenefit = Number(service.manual_discount || 0);
     const detected = Number(service.used || 0);
+    const autoBenefit = Number(service.detected_discount || 0);
+    const totalBenefit = Number(service.discount || 0);
+    const benefitDiff = totalBenefit - autoBenefit;
     const rate = limit > 0 ? Math.min(100, Math.max(0, (used * 100) / limit)) : 0;
     const areas = Object.values(service.areas || {});
+    const suggestions = Array.isArray(service.suggestions)
+      ? service.suggestions
+      : [];
 
     const areaRows = areas
       .map((area) => {
@@ -267,6 +273,48 @@ class CardBenefitPanel extends HTMLElement {
       })
       .join("");
 
+    const suggestionRows = suggestions
+      .map(
+        (item) => `<div class="suggestion">
+          <div><strong>${escapeHtml(item.merchant)}</strong><small>${this._won(
+            item.amount
+          )} · ${escapeHtml(formatTime(item.occurred_at))}</small></div>
+          <div class="suggestion-side">
+            <span>${escapeHtml(item.area_name || item.area)} 영역</span>
+            <strong>+${this._won(item.expected_discount)}</strong>
+            <small>${escapeHtml(
+              (item.categories || [item.category])
+                .slice(0, 3)
+                .map((category) => this._categoryName(category))
+                .join(" / ")
+            )}${(item.categories || []).length > 3 ? " 외" : ""}</small>
+            <small>${item.exact ? "차이 일치" : `남는 차이 ${this._signedWon(item.difference)}`}</small>
+          </div>
+        </div>`
+      )
+      .join("");
+    const suggestionBlock =
+      manualBenefit !== 0
+        ? `<div class="benefit-diff">
+            <span>계산 ${this._won(autoBenefit)}</span>
+            <span>수동 입력 ${this._won(totalBenefit)}</span>
+            <strong>차이 ${this._signedWon(benefitDiff)}</strong>
+          </div>
+          ${
+            benefitDiff > 0
+              ? `<div class="suggestions">
+                  <div class="suggestions-title">역추적 추천 · 미배정 거래로 차이를 맞춰보기</div>
+                  ${
+                    suggestionRows ||
+                    '<div class="suggestion-empty">차이를 만들 수 있는 미배정 거래가 없습니다. 거래 탭에서 직접 카테고리를 지정하세요.</div>'
+                  }
+                </div>`
+              : benefitDiff < 0
+                ? '<div class="suggestion-note">자동 계산이 수동 입력보다 큽니다. 미배정 거래를 더 배정해서는 차이를 줄일 수 없습니다.</div>'
+                : ""
+          }`
+        : "";
+
     return `<article class="service-card">
       <div class="service-head">
         <div><span class="badge">서비스</span><h3>${escapeHtml(
@@ -285,10 +333,11 @@ class CardBenefitPanel extends HTMLElement {
       }</div>
       <div class="progress small"><span style="width:${rate}%"></span></div>
       <div class="service-sub">받은 혜택 ${this._won(
-        service.discount
+        totalBenefit
       )} · 자동 감지 ${this._won(detected)} · 소진 ${this._percent(
         rate
       )}</div>
+      ${suggestionBlock}
       <div class="areas">${
         areaRows || '<div class="empty small">영역이 없습니다.</div>'
       }</div>
@@ -319,6 +368,14 @@ class CardBenefitPanel extends HTMLElement {
     const serviceCards = services
       .map((service) => this._renderOverviewService(service))
       .join("");
+    const computedBenefit = Math.min(
+      limit,
+      services.reduce(
+        (total, service) => total + Number(service.detected_discount || 0),
+        0
+      )
+    );
+    const totalBenefitDiff = benefit - computedBenefit;
     const period = card
       ? `${this._shortDate(card.period_start)} – ${this._shortDate(
           card.period_end
@@ -359,6 +416,7 @@ class CardBenefitPanel extends HTMLElement {
         .hero-rate { font-size: 24px; font-weight: 500; }
         .hero-foot { display: flex; flex-wrap: wrap; gap: 8px 20px; justify-content: space-between; font-size: 13px; opacity: 0.9; margin-top: 10px; }
         .hero-foot strong { font-size: 16px; }
+        .hero-diff { border-top: 1px solid rgb(255 255 255 / 20%); padding-top: 8px; margin-top: 8px; opacity: 0.95; }
         .progress { height: 8px; margin-top: 18px; border-radius: 999px; overflow: hidden; background: var(--divider-color); }
         .progress > span { display: block; height: 100%; border-radius: 999px; background: var(--primary-color); }
         .hero .progress { background: rgb(255 255 255 / 24%); }
@@ -383,6 +441,18 @@ class CardBenefitPanel extends HTMLElement {
         .service-meta { margin-top: 12px; font-size: 13px; }
         .service-meta strong { font-weight: 500; }
         .service-sub { color: var(--secondary-text-color); font-size: 11px; margin-top: 5px; }
+        .benefit-diff { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; margin-top: 10px; padding: 7px 9px; border-radius: 8px; background: var(--secondary-background-color); color: var(--secondary-text-color); font-size: 11px; }
+        .benefit-diff strong { margin-left: auto; color: var(--primary-text-color); font-size: 12px; font-weight: 500; }
+        .suggestions { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--divider-color); }
+        .suggestions-title { color: var(--secondary-text-color); font-size: 10px; font-weight: 500; letter-spacing: 0.04em; text-transform: uppercase; margin-bottom: 4px; }
+        .suggestion { display: flex; flex-wrap: wrap; gap: 6px 12px; justify-content: space-between; padding: 7px 0; border-bottom: 1px solid var(--divider-color); }
+        .suggestion:last-child { border-bottom: 0; }
+        .suggestion strong { display: block; font-size: 12px; font-weight: 500; }
+        .suggestion small { display: block; color: var(--secondary-text-color); font-size: 10px; margin-top: 1px; }
+        .suggestion-side { text-align: right; }
+        .suggestion-side span { display: block; color: var(--secondary-text-color); font-size: 10px; }
+        .suggestion-side strong { color: var(--primary-color); }
+        .suggestion-empty, .suggestion-note { color: var(--secondary-text-color); font-size: 10px; line-height: 1.5; margin-top: 7px; }
         .areas { margin-top: 12px; border-top: 1px solid var(--divider-color); }
         .area-row { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; padding: 9px 0; border-bottom: 1px solid var(--divider-color); }
         .area-row:last-child { border-bottom: 0; }
@@ -427,6 +497,17 @@ class CardBenefitPanel extends HTMLElement {
                   <div class="hero-foot"><span>남은 혜택 <strong>${this._won(
                     remaining
                   )}</strong></span><span>${period}</span></div>
+                  ${
+                    totalBenefitDiff !== 0
+                      ? `<div class="hero-foot hero-diff">
+                          <span>계산 ${this._won(computedBenefit)}</span>
+                          <span>수동 입력 ${this._won(benefit)}</span>
+                          <span>차이 <strong>${this._signedWon(
+                            totalBenefitDiff
+                          )}</strong></span>
+                        </div>`
+                      : ""
+                  }
                 </section>
                 <div class="stats">
                   <div class="stat"><span>전월 실적</span><strong>${this._won(

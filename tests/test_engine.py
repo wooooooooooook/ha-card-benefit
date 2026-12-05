@@ -18,6 +18,35 @@ def previous_spend(amount: float = 900_000, merchant: str = "이마트") -> obje
     return tx(amount, at(20, 12, month=11), merchant)
 
 
+def test_assignment_suggestion_matches_manual_benefit_gap():
+    """An unassigned transaction is suggested when it fills the gap."""
+    profile = make_profile()
+    transactions = [
+        previous_spend(),
+        tx(8_700, at(3, 16), "서울아동병원"),
+        tx(1_300, at(4, 10), "알수없는가맹점", categories=()),
+    ]
+
+    result = engine.suggest_assignments(
+        profile, transactions, NOW, "daily_plan", 500
+    )
+
+    assert result["detected"] == 435
+    assert result["difference"] == 65
+    assert result["suggestions"]
+    matches = [
+        suggestion
+        for suggestion in result["suggestions"]
+        if suggestion["area"] == "living"
+    ]
+    assert matches
+    suggestion = matches[0]
+    assert suggestion["merchant"] == "알수없는가맹점"
+    assert "hospital" in suggestion["categories"]
+    assert suggestion["expected_discount"] == 65
+    assert suggestion["exact"] is True
+
+
 def test_missing_previous_spend_assumes_the_minimum_tier():
     """Without any previous-month data the minimum tier is assumed."""
     state = engine.evaluate(make_profile(), [tx(8700, at(2), "스타벅스 강남")], NOW)

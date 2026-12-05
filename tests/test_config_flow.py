@@ -493,6 +493,43 @@ async def test_websocket_overview(hass: HomeAssistant, hass_ws_client):
     assert daily["areas"]["living"]["discount"] == 435
     assert card["last_transaction"]["merchant"] == "서울아동병원"
 
+    # A 1,300 won unassigned transaction can fill a 65 won benefit gap.
+    await hass.services.async_call(
+        DOMAIN,
+        "parse_message",
+        {
+            "card": "shinhan_0330",
+            "message": (
+                "신한카드(0330)승인 김*욱 1,300원(일시불) "
+                "12/04 10:00 알수없는가맹점 누적586,454원"
+            ),
+            "posted_at": "2026-12-05T09:00:00+09:00",
+        },
+        blocking=True,
+        return_response=True,
+    )
+    daily_number = _state(hass, entry, "number", "usage_daily_plan")
+    await hass.services.async_call(
+        "number",
+        "set_value",
+        {"entity_id": daily_number.entity_id, "value": 500},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    await client.send_json({"id": 2, "type": "card_benefit/overview"})
+    response = await client.receive_json()
+    card = response["result"]["cards"][0]
+    daily = card["services"]["daily_plan"]
+    assert daily["manual_discount"] == 65
+    assert daily["suggestion_difference"] == 0
+    suggestion = next(
+        item for item in daily["suggestions"] if item["area"] == "living"
+    )
+    assert suggestion["expected_discount"] == 65
+    assert suggestion["exact"] is True
+    assert "hospital" in suggestion["categories"]
+
 
 async def test_invalid_slug_and_duplicate(hass: HomeAssistant):
     """Slug validation and duplicates are reported as form errors."""
