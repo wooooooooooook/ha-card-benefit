@@ -175,6 +175,11 @@ class CardBenefitPanel extends HTMLElement {
     return `${Number(value || 0).toLocaleString("ko-KR")}원`;
   }
 
+  _signedWon(value) {
+    const amount = Number(value || 0);
+    return `${amount > 0 ? "+" : ""}${this._won(amount)}`;
+  }
+
   _percent(value) {
     return `${Number(value || 0).toLocaleString("ko-KR", {
       maximumFractionDigits: 1,
@@ -230,8 +235,8 @@ class CardBenefitPanel extends HTMLElement {
     const limit = Number(service.limit || 0);
     const used = Number(service.used || 0);
     const remaining = Number(service.remaining || 0);
-    const manual = Number(service.manual_used || 0);
-    const detected = Number(service.detected_used || 0);
+    const manualBenefit = Number(service.manual_discount || 0);
+    const detected = Number(service.used || 0);
     const rate = limit > 0 ? Math.min(100, Math.max(0, (used * 100) / limit)) : 0;
     const areas = Object.values(service.areas || {});
 
@@ -271,10 +276,12 @@ class CardBenefitPanel extends HTMLElement {
           remaining
         )}</strong><span>남은 한도</span></div>
       </div>
-      <div class="service-meta">사용 <strong>${this._won(
+      <div class="service-meta">이용 <strong>${this._won(
         used
-      )}</strong> / 한도 ${this._won(limit)}${
-        manual > 0 ? ` · 수동 보정 ${this._won(manual)}` : ""
+      )}</strong> / 이용한도 ${this._won(limit)}${
+        manualBenefit !== 0
+          ? ` · 혜택 보정 ${this._signedWon(manualBenefit)}`
+          : ""
       }</div>
       <div class="progress small"><span style="width:${rate}%"></span></div>
       <div class="service-sub">받은 혜택 ${this._won(

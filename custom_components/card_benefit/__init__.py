@@ -359,6 +359,45 @@ class CardBenefitRuntime:
                 usage[service_id] = usage.get(service_id, 0.0) + amount
         return usage
 
+    def _service_benefit(self, slug: str) -> dict[str, float]:
+        """Return the manual benefit offsets of a card's current period."""
+        profile = self.profiles[slug]
+        return self.store.benefit(slug, self._period(profile).key)
+
+    def _group_benefit(self, profile: CardProfile) -> dict[str, float]:
+        """Return the combined manual benefit offsets of a card group."""
+        benefit: dict[str, float] = {}
+        for member in self.group_members(profile):
+            for service_id, amount in self._service_benefit(member).items():
+                benefit[service_id] = benefit.get(service_id, 0.0) + amount
+        return benefit
+
+    async def async_set_service_benefit(
+        self, slug: str, service_id: str, amount: float
+    ) -> None:
+        """Correct the benefit limit consumed by one service.
+
+        The entered value is the actual benefit consumed, including the
+        detected discount. The difference is stored as a signed offset so
+        entering the detected amount again does not count it twice.
+        """
+        profile = self.profiles[slug]
+        period = self._period(profile)
+        state = self.state(slug)
+        detected = 0.0
+        if state is not None:
+            service = state.services.get(service_id)
+            if service is not None:
+                detected = service.detected_discount
+        offset = float(amount) - detected
+        self.store.set_benefit(slug, period.key, service_id, offset)
+        if len(self.group_members(profile)) > 1:
+            for member in self.group_members(profile):
+                if member != slug:
+                    self.store.set_benefit(member, period.key, service_id, 0)
+        self.async_recompute()
+        self.store.async_save()
+
     async def async_set_service_usage(
         self, slug: str, service_id: str, amount: float
     ) -> None:
@@ -437,6 +476,7 @@ class CardBenefitRuntime:
                     transactions,
                     now,
                     manual_usage=self._group_usage(profile),
+                    manual_benefit=self._group_benefit(profile),
                 )
             except Exception:  # noqa: BLE001 - never break the recorder
                 _LOGGER.exception("Failed to evaluate benefits for %s", slug)
@@ -740,6 +780,7 @@ class CardBenefitRuntime:
             dt_util.utcnow(),
             group_transactions=ledger if len(member_slugs) > 1 else None,
             manual_usage=self._group_usage(profile),
+            manual_benefit=self._group_benefit(profile),
         )
 
 

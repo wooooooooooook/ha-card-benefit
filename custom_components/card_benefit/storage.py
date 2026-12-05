@@ -40,6 +40,7 @@ class CardBenefitStore:
             "cards": {},
             "fingerprints": [],
             "usage": {},
+            "benefit": {},
         }
 
     async def async_load(self) -> None:
@@ -61,6 +62,10 @@ class CardBenefitStore:
         usage = stored.get("usage")
         if isinstance(usage, dict):
             self.data["usage"] = usage
+
+        benefit = stored.get("benefit")
+        if isinstance(benefit, dict):
+            self.data["benefit"] = benefit
 
     def async_save(self) -> None:
         """Schedule a debounced save of the ledger."""
@@ -141,6 +146,36 @@ class CardBenefitStore:
             slug_usage.pop(period_key, None)
         for key in sorted(slug_usage)[:-13]:
             slug_usage.pop(key, None)
+
+    def benefit(self, slug: str, period_key: str) -> dict[str, float]:
+        """Return the manual service benefit offsets of a period."""
+        raw = self.data["benefit"].get(slug)
+        if not isinstance(raw, dict):
+            return {}
+        values = raw.get(period_key)
+        if not isinstance(values, dict):
+            return {}
+
+        benefit: dict[str, float] = {}
+        for service_id, amount in values.items():
+            if isinstance(amount, (int, float)):
+                benefit[str(service_id)] = float(amount)
+        return benefit
+
+    def set_benefit(
+        self, slug: str, period_key: str, service_id: str, amount: float
+    ) -> None:
+        """Store a signed service benefit offset, keeping recent periods."""
+        slug_benefit = self.data["benefit"].setdefault(slug, {})
+        values = slug_benefit.setdefault(period_key, {})
+        if amount:
+            values[service_id] = float(amount)
+        else:
+            values.pop(service_id, None)
+        if not values:
+            slug_benefit.pop(period_key, None)
+        for key in sorted(slug_benefit)[:-13]:
+            slug_benefit.pop(key, None)
 
     def has_fingerprint(self, value: str) -> bool:
         """Return True when a notification was already processed."""

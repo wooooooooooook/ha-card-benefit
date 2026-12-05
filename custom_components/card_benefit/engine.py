@@ -74,11 +74,17 @@ class ServiceState:
     spendable: float
     areas: dict[str, AreaState] = field(default_factory=dict)
     manual_used: float = 0.0
+    manual_discount: float = 0.0
+
+    @property
+    def detected_discount(self) -> float:
+        """Return the discount detected from the transactions."""
+        return sum(area.discount for area in self.areas.values())
 
     @property
     def discount(self) -> float:
-        """Return the discount earned in every area of the service."""
-        return sum(area.discount for area in self.areas.values())
+        """Return the discount consumed from the benefit limit."""
+        return max(0.0, self.detected_discount + self.manual_discount)
 
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON serialisable representation."""
@@ -88,6 +94,8 @@ class ServiceState:
             "limit": self.limit,
             "used": self.used,
             "discount": self.discount,
+            "detected_discount": self.detected_discount,
+            "manual_discount": self.manual_discount,
             "manual_used": self.manual_used,
             "detected_used": max(0.0, self.used - self.manual_used),
             "remaining": self.remaining,
@@ -387,6 +395,7 @@ def evaluate(
     *,
     group_transactions: Iterable[Transaction] | None = None,
     manual_usage: Mapping[str, float] | None = None,
+    manual_benefit: Mapping[str, float] | None = None,
 ) -> CardState:
     """Evaluate every benefit rule for the current period."""
     tz = profile.timezone or now.tzinfo
@@ -434,6 +443,10 @@ def evaluate(
     manual_used = {
         service_id: max(0.0, float(amount))
         for service_id, amount in (manual_usage or {}).items()
+    }
+    benefit_offsets = {
+        service_id: float(amount)
+        for service_id, amount in (manual_benefit or {}).items()
     }
     # A manual offset is usage that happened before the integration saw the
     # transaction, so it consumes the limit before the parsed transactions.
@@ -617,6 +630,7 @@ def evaluate(
         )
 
     services: dict[str, ServiceState] = {}
+    benefit_adjustment = 0.0
     for service in profile.services:
         limit = service_limits.get(service.id, 0.0)
         used = service_used.get(service.id, 0.0)
@@ -629,6 +643,7 @@ def evaluate(
             remaining=remaining,
             spendable=0.0,
             manual_used=manual_used.get(service.id, 0.0),
+            manual_discount=benefit_offsets.get(service.id, 0.0),
         )
 
         best_rate = max((area.rate for area in service.areas), default=0.0)
@@ -655,7 +670,14 @@ def evaluate(
             )
             service_state.areas[area.id] = state
 
+        detected = sum(area.discount for area in service_state.areas.values())
+        adjusted = max(0.0, detected + service_state.manual_discount)
+        benefit_adjustment += adjusted - detected
         services[service.id] = service_state
+
+    month_benefit = max(0.0, month_benefit + benefit_adjustment)
+    if tier.monthly_cap > 0:
+        month_benefit = min(month_benefit, tier.monthly_cap)
 
     return CardState(
         month_key=period.key,
@@ -685,6 +707,7 @@ def quote(
     *,
     group_transactions: Iterable[Transaction] | None = None,
     manual_usage: Mapping[str, float] | None = None,
+    manual_benefit: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Return the expected discount and remaining limits of one purchase."""
     ledger = list(transactions)
@@ -694,6 +717,7 @@ def quote(
         now,
         group_transactions=group_transactions,
         manual_usage=manual_usage,
+        manual_benefit=manual_benefit,
     )
     after = evaluate(
         profile,
@@ -701,6 +725,7 @@ def quote(
         now,
         group_transactions=group_transactions,
         manual_usage=manual_usage,
+        manual_benefit=manual_benefit,
     )
 
     matched = None

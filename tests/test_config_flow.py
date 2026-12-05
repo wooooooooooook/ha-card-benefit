@@ -176,24 +176,52 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     assert daily_benefit.attributes["used"] == 8_700
     assert daily_benefit.attributes["remaining"] == 16_300
 
-    # The number input shows the actual used total, including the hospital
-    # transaction, so entering the same value does not double count it.
-    daily_usage = _state(hass, entry, "number", "usage_daily_plan")
-    assert float(daily_usage.state) == 8_700
-    assert daily_usage.attributes["detected_used"] == 8_700
-    assert daily_usage.attributes["manual_used"] == 0
+    # The number input shows the benefit limit consumed by the hospital
+    # transaction (8,700 × 5% = 435), not the transaction amount.
+    daily_benefit = _state(hass, entry, "number", "usage_daily_plan")
+    assert float(daily_benefit.state) == 435
+    assert daily_benefit.attributes["detected_discount"] == 435
+    assert daily_benefit.attributes["manual_discount"] == 0
 
-    # Entering the detected total again keeps the same total and benefit.
+    # Entering the detected benefit again keeps the same total and benefit.
     await hass.services.async_call(
         "number",
         "set_value",
-        {"entity_id": daily_usage.entity_id, "value": 8_700},
+        {"entity_id": daily_benefit.entity_id, "value": 435},
         blocking=True,
     )
     await hass.async_block_till_done()
-    daily_usage = _state(hass, entry, "number", "usage_daily_plan")
-    assert float(daily_usage.state) == 8_700
-    assert daily_usage.attributes["manual_used"] == 0
+    daily_benefit = _state(hass, entry, "number", "usage_daily_plan")
+    assert float(daily_benefit.state) == 435
+    assert daily_benefit.attributes["manual_discount"] == 0
+    benefit = _state(hass, entry, "sensor", "month_benefit")
+    assert float(benefit.state) == 435
+
+    # A manual benefit correction changes the consumed benefit limit.
+    await hass.services.async_call(
+        "number",
+        "set_value",
+        {"entity_id": daily_benefit.entity_id, "value": 500},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    daily_benefit = _state(hass, entry, "number", "usage_daily_plan")
+    assert float(daily_benefit.state) == 500
+    assert daily_benefit.attributes["manual_discount"] == 65
+    benefit = _state(hass, entry, "sensor", "month_benefit")
+    assert float(benefit.state) == 500
+    assert benefit.attributes["remaining"] == 49_500
+
+    # Setting it back to the detected 435 removes the correction.
+    await hass.services.async_call(
+        "number",
+        "set_value",
+        {"entity_id": daily_benefit.entity_id, "value": 435},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    daily_benefit = _state(hass, entry, "number", "usage_daily_plan")
+    assert daily_benefit.attributes["manual_discount"] == 0
     benefit = _state(hass, entry, "sensor", "month_benefit")
     assert float(benefit.state) == 435
 
@@ -271,7 +299,7 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     assert device is not None
     assert card.subentry_id in device.config_entries_subentries[entry.entry_id]
 
-    # The number input is the actual used total of the service.
+    # The number input is the actual benefit-limit consumption.
     assert float(usage.state) == 0
     await hass.services.async_call(
         "number",
@@ -283,10 +311,12 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
 
     usage = _state(hass, entry, "number", "usage_time_plan")
     assert float(usage.state) == 3_000
+    # The spend limit is unchanged; the correction applies to the benefit
+    # limit, so the month benefit grows by the entered 3,000.
     remaining = _state(hass, entry, "sensor", "time_plan_remaining")
-    assert float(remaining.state) == 7_000
+    assert float(remaining.state) == 10_000
     benefit = _state(hass, entry, "sensor", "month_benefit")
-    assert float(benefit.state) == 870
+    assert float(benefit.state) == 3_870
 
 
 async def test_panel_rules_edit(hass: HomeAssistant, hass_ws_client):
@@ -456,6 +486,8 @@ async def test_websocket_overview(hass: HomeAssistant, hass_ws_client):
     daily = card["services"]["daily_plan"]
     assert daily["used"] == 8_700
     assert daily["discount"] == 435
+    assert daily["detected_discount"] == 435
+    assert daily["manual_discount"] == 0
     assert daily["manual_used"] == 0
     assert daily["detected_used"] == 8_700
     assert daily["areas"]["living"]["discount"] == 435

@@ -468,6 +468,8 @@ class ServiceBenefitSensor(CardBenefitEntity):
                 "used": service.used,
                 "manual_used": service.manual_used,
                 "detected_used": max(0.0, service.used - service.manual_used),
+                "manual_discount": service.manual_discount,
+                "detected_discount": service.detected_discount,
                 "remaining": service.remaining,
                 "areas": {
                     key: area.as_dict() for key, area in service.areas.items()
