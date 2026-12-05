@@ -485,6 +485,8 @@ def evaluate(
         for transaction in ledger
         if period.contains(periods.local_date(transaction.occurred_at, tz))
     ]
+    now_local = now.astimezone(tz)
+    today = now_local.date()
 
     for transaction in period_transactions:
         if last_transaction is None or transaction.occurred_at >= datetime.fromisoformat(
@@ -616,7 +618,8 @@ def evaluate(
 
         state.used_spend += transaction.amount
         state.discount += discount
-        state.count_daily += 1
+        if day == today:
+            state.count_daily += 1
         state.count_monthly += 1
 
         discounts.append(
@@ -668,7 +671,6 @@ def evaluate(
                 if area.per_txn_cap is not None
                 else state.spendable
             )
-            now_local = now.astimezone(tz)
             state.eligible_now = bool(
                 area.time_allowed(now_local.time())
                 and area.weekday_allowed(now_local.weekday())

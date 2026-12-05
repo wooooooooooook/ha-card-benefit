@@ -99,7 +99,6 @@ def test_cafe_discount_with_tier_limit():
     cafe = time_plan.areas["cafe"]
     assert cafe.discount == 870
     assert cafe.used_spend == 8700
-    assert cafe.remaining_daily == 0
     assert cafe.spendable == 91_300
     assert cafe.spendable_per_transaction == 10_000
 
@@ -140,12 +139,30 @@ def test_daily_count_limit():
             tx(5_000, at(2, 8), "스타벅스 강남"),
             tx(5_000, at(2, 9), "투썸플레이스"),
         ],
-        NOW,
+        at(2, 10),
     )
 
     assert state.month_benefit == 500
     assert state.services["time_plan"].areas["cafe"].remaining_daily == 0
     assert any("횟수" in item["reason"] for item in state.skipped)
+
+
+def test_daily_count_only_counts_today():
+    """A transaction from another day does not consume today's count."""
+    profile = make_profile()
+    state = engine.evaluate(
+        profile, [previous_spend(), tx(5_000, at(2, 8), "스타벅스 강남")], NOW
+    )
+
+    cafe = state.services["time_plan"].areas["cafe"]
+    assert cafe.discount == 500
+    assert cafe.count_daily == 0
+    assert cafe.remaining_daily == 1
+
+    same_day = engine.evaluate(
+        profile, [previous_spend(), tx(5_000, at(5, 8), "스타벅스 강남")], NOW
+    )
+    assert same_day.services["time_plan"].areas["cafe"].remaining_daily == 0
 
 
 def test_plan_day_doubles_the_rate():

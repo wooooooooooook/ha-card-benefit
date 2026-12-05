@@ -640,7 +640,8 @@ class CardBenefitPanel extends HTMLElement {
         .tabs button.active { background: var(--card-background-color); color: var(--primary-text-color); box-shadow: 0 1px 2px rgb(0 0 0 / 12%); font-weight: 500; }
         .hint { color: var(--secondary-text-color); font-size: 13px; margin: 8px 0 20px; }
         .status { min-height: 20px; color: var(--secondary-text-color); font-size: 13px; margin: 8px 0; }
-        table { width: 100%; border-collapse: collapse; background: var(--card-background-color); border-radius: 8px; overflow: hidden; }
+        .table-wrap { overflow-x: auto; margin-bottom: 4px; }
+        table { width: 100%; min-width: 680px; border-collapse: collapse; background: var(--card-background-color); border-radius: 8px; overflow: hidden; }
         th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--divider-color); font-size: 14px; }
         th { color: var(--secondary-text-color); font-weight: 500; background: var(--secondary-background-color); }
         tbody tr { cursor: pointer; }
@@ -657,7 +658,7 @@ class CardBenefitPanel extends HTMLElement {
         label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
         .actions { display: flex; gap: 8px; margin-top: 16px; }
         @media (max-width: 760px) {
-          th:nth-child(1), td:nth-child(1), th:nth-child(4), td:nth-child(4) { display: none; }
+          .wrap { padding: 16px 10px 48px; }
         }
       </style>
       <div class="wrap">
@@ -671,8 +672,8 @@ class CardBenefitPanel extends HTMLElement {
         <div class="status">${escapeHtml(this._status)}</div>
         ${
           this._cards.length
-            ? `<table><thead><tr><th>일시</th><th>가맹점</th><th class="amount">금액</th><th class="amount">혜택</th><th>카테고리</th><th>태그</th></tr></thead>
-               <tbody>${rows}</tbody></table>
+            ? `<div class="table-wrap"><table><thead><tr><th>일시</th><th>가맹점</th><th class="amount">금액</th><th class="amount">혜택</th><th>카테고리</th><th>태그</th></tr></thead>
+               <tbody>${rows}</tbody></table></div>
                ${rows ? "" : '<div class="empty">저장된 거래가 없습니다. 알림을 받거나 누락 알림을 입력하세요.</div>'}`
             : '<div class="empty">설정된 카드가 없습니다. 통합에서 카드를 먼저 추가하세요.</div>'
         }
@@ -1193,7 +1194,7 @@ class CardBenefitPanel extends HTMLElement {
         .section summary { cursor: pointer; padding: 14px 16px; font-weight: 500; background: var(--secondary-background-color); }
         .section-body { padding: 16px; }
         .table-wrap { overflow-x: auto; }
-        table { width: 100%; border-collapse: collapse; }
+        table { width: 100%; min-width: 620px; border-collapse: collapse; }
         th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--divider-color); vertical-align: top; }
         th { color: var(--secondary-text-color); font-weight: 500; font-size: 13px; }
         td input { width: 100%; box-sizing: border-box; }
