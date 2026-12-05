@@ -11,10 +11,12 @@ import hashlib
 import logging
 from collections.abc import Callable, Iterable
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
 from typing import Any
 
 import voluptuous as vol
 
+from homeassistant.components import websocket_api
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import Event, HomeAssistant, ServiceCall, SupportsResponse, callback
 from homeassistant.exceptions import HomeAssistantError
@@ -47,6 +49,10 @@ from .storage import CardBenefitStore, fingerprint
 _LOGGER = logging.getLogger(__name__)
 
 CARD_SCHEMA = vol.Schema({vol.Required("card"): cv.string})
+
+CHANNEL_TAGS = frozenset({"app", "smart_order", "inapp", "auto_pay"})
+FLAG_TAGS = frozenset({"interest_free", "point_use", "promo"})
+CHANNELS = ["offline", "app", "smart_order", "inapp", "auto_pay"]
 
 PARSE_MESSAGE_SCHEMA = CARD_SCHEMA.extend(
     {
@@ -466,6 +472,44 @@ class CardBenefitRuntime:
         self.store.async_save()
         return True
 
+    async def async_update_transaction(
+        self,
+        slug: str,
+        transaction_id: str,
+        *,
+        channel: str | None = None,
+        tags: Iterable[str] | None = None,
+        categories: Iterable[str] | None = None,
+    ) -> bool:
+        """Replace the editable tags and categories of a transaction."""
+        transactions = self.store.transactions(slug)
+        for transaction in transactions:
+            if transaction.id != transaction_id:
+                continue
+
+            merged = set(transaction.tags) - CHANNEL_TAGS - FLAG_TAGS
+            if tags is not None:
+                merged.update(set(tags) & FLAG_TAGS)
+            else:
+                merged.update(set(transaction.tags) & FLAG_TAGS)
+            if channel is not None:
+                if channel in CHANNEL_TAGS:
+                    merged.add(channel)
+            else:
+                merged.update(set(transaction.tags) & CHANNEL_TAGS)
+            transaction.tags = merged
+
+            if categories is not None:
+                transaction.categories = tuple(
+                    dict.fromkeys(str(item) for item in categories)
+                )
+
+            self.store.set_transactions(slug, transactions)
+            self.async_recompute()
+            self.store.async_save()
+            return True
+        return False
+
     async def async_tag_transaction(
         self, slug: str, transaction_id: str, tags: Iterable[str]
     ) -> bool:
@@ -549,8 +593,165 @@ class CardBenefitRuntime:
         )
 
 
+async def _async_setup_panel(hass: HomeAssistant) -> None:
+    """Register the transaction panel once."""
+    data = hass.data.setdefault(DOMAIN, {})
+    if data.get("panel") or "frontend" not in hass.config.components:
+        return
+    data["panel"] = True
+
+    if "http" in hass.config.components:
+        from homeassistant.components.http import StaticPathConfig
+
+        await hass.http.async_register_static_paths(
+            [
+                StaticPathConfig(
+                    "/card_benefit",
+                    str(Path(__file__).parent / "frontend"),
+                    cache_headers=False,
+                )
+            ]
+        )
+
+    from homeassistant.components import frontend
+
+    frontend.async_register_built_in_panel(
+        hass,
+        component_name="custom",
+        sidebar_title="카드 혜택",
+        sidebar_icon="mdi:credit-card",
+        frontend_url_path="card-benefit",
+        config={
+            "_panel_custom": {
+                "name": "card-benefit-panel",
+                "module_url": "/card_benefit/panel.js",
+                "embed_iframe": False,
+                "trust_external": False,
+            }
+        },
+        require_admin=False,
+    )
+
+
+def _async_setup_websocket(hass: HomeAssistant) -> None:
+    """Register the panel WebSocket commands once."""
+    data = hass.data.setdefault(DOMAIN, {})
+    if data.get("websocket"):
+        return
+    data["websocket"] = True
+    websocket_api.async_register_command(hass, _ws_cards)
+    websocket_api.async_register_command(hass, _ws_transactions)
+    websocket_api.async_register_command(hass, _ws_update_transaction)
+
+
+@websocket_api.websocket_command({vol.Required("type"): "card_benefit/cards"})
+@websocket_api.async_response
+async def _ws_cards(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """Return the configured cards and the editable labels."""
+    cards: list[dict[str, Any]] = []
+    labels: dict[str, str] = {
+        category: categories.display_name(category)
+        for category in categories.CATEGORY_NAMES
+    }
+
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        runtime = getattr(entry, "runtime_data", None)
+        if runtime is None:
+            continue
+        for slug, profile in runtime.profiles.items():
+            cards.append(
+                {"slug": slug, "name": profile.name, "brand": profile.brand}
+            )
+            for service in profile.services:
+                for area in service.areas:
+                    for category in area.categories:
+                        labels.setdefault(
+                            category, categories.display_name(category)
+                        )
+            for category in profile.category_overrides:
+                labels.setdefault(category, categories.display_name(category))
+
+    connection.send_result(
+        msg["id"],
+        {
+            "cards": cards,
+            "categories": [
+                {"id": key, "name": value}
+                for key, value in sorted(labels.items())
+            ],
+            "channels": CHANNELS,
+            "flags": sorted(FLAG_TAGS),
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "card_benefit/transactions",
+        vol.Required("card"): cv.string,
+    }
+)
+@websocket_api.async_response
+async def _ws_transactions(
+    hass: HomeAssistant, connection, msg: dict[str, Any]
+) -> None:
+    """Return the ledger of a card, newest first."""
+    try:
+        runtime = _resolve(hass, msg["card"])
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+        return
+
+    transactions = sorted(
+        runtime.ledger(msg["card"]),
+        key=lambda transaction: transaction.occurred_at,
+        reverse=True,
+    )
+    connection.send_result(
+        msg["id"],
+        {"transactions": [transaction.to_dict() for transaction in transactions]},
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "card_benefit/update_transaction",
+        vol.Required("card"): cv.string,
+        vol.Required("transaction_id"): cv.string,
+        vol.Optional("channel"): vol.In(CHANNELS),
+        vol.Optional("tags"): vol.All(cv.ensure_list, [cv.string]),
+        vol.Optional("categories"): vol.All(cv.ensure_list, [cv.string]),
+    }
+)
+@websocket_api.async_response
+async def _ws_update_transaction(
+    hass: HomeAssistant, connection, msg: dict[str, Any]
+) -> None:
+    """Replace the editable tags and categories of one transaction."""
+    try:
+        runtime = _resolve(hass, msg["card"])
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+        return
+
+    updated = await runtime.async_update_transaction(
+        msg["card"],
+        msg["transaction_id"],
+        channel=msg.get("channel"),
+        tags=msg.get("tags"),
+        categories=msg.get("categories"),
+    )
+    if not updated:
+        connection.send_error(msg["id"], "not_found", "Transaction not found")
+        return
+    connection.send_result(msg["id"], {"updated": True})
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up a card benefit config entry."""
+    await _async_setup_panel(hass)
+    _async_setup_websocket(hass)
+
     runtime = CardBenefitRuntime(hass, entry)
     await runtime.async_setup()
     await async_setup_services(hass)

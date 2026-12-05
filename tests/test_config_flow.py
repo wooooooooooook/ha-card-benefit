@@ -68,6 +68,24 @@ def _state(hass: HomeAssistant, entry: ConfigEntry, platform: str, key: str):
     return state
 
 
+async def _add_card(hass: HomeAssistant, entry: ConfigEntry, **overrides):
+    """Create one card subentry with the default advanced rules."""
+    result = await hass.config_entries.subentries.async_init(
+        (entry.entry_id, "card"), context={"source": "user"}
+    )
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"], _card_payload(**overrides)
+    )
+    assert result["type"] == "form"
+    assert result["step_id"] == "advanced"
+    result = await hass.config_entries.subentries.async_configure(
+        result["flow_id"],
+        {"advanced": json.dumps(presets.advanced_defaults())},
+    )
+    assert result["type"] == "create_entry"
+    await hass.async_block_till_done()
+
+
 def _card_payload(**overrides):
     payload = {
         "name": "신한카드 Discount Plan+",
@@ -213,6 +231,68 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     assert text.state == message
     benefit = _state(hass, entry, "sensor", "month_benefit")
     assert float(benefit.state) == 870
+
+
+async def test_websocket_transaction_edit(hass: HomeAssistant, hass_ws_client):
+    """The panel lists a transaction and replaces its tags and category."""
+    entry = await _create_entry(hass)
+    await _add_card(hass, entry, slug="shinhan_0330")
+    await hass.services.async_call(
+        DOMAIN,
+        "adjust_spend",
+        {"card": "shinhan_0330", "amount": 500_000, "month": "2026-11"},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    client = await hass_ws_client(hass)
+
+    await client.send_json({"id": 1, "type": "card_benefit/cards"})
+    cards = await client.receive_json()
+    assert cards["success"] is True
+    assert cards["result"]["cards"][0]["slug"] == "shinhan_0330"
+    assert any(
+        category["id"] == "cafe" for category in cards["result"]["categories"]
+    )
+
+    await client.send_json(
+        {
+            "id": 2,
+            "type": "card_benefit/transactions",
+            "card": "shinhan_0330",
+        }
+    )
+    listing = await client.receive_json()
+    assert listing["success"] is True
+    transaction = listing["result"]["transactions"][0]
+    assert transaction["amount"] == 500_000
+
+    await client.send_json(
+        {
+            "id": 3,
+            "type": "card_benefit/update_transaction",
+            "card": "shinhan_0330",
+            "transaction_id": transaction["id"],
+            "channel": "app",
+            "tags": ["interest_free"],
+            "categories": ["cafe"],
+        }
+    )
+    updated = await client.receive_json()
+    assert updated["success"] is True
+
+    await client.send_json(
+        {
+            "id": 4,
+            "type": "card_benefit/transactions",
+            "card": "shinhan_0330",
+        }
+    )
+    listing = await client.receive_json()
+    transaction = listing["result"]["transactions"][0]
+    assert "app" in transaction["tags"]
+    assert "interest_free" in transaction["tags"]
+    assert transaction["categories"] == ["cafe"]
 
 
 async def test_invalid_slug_and_duplicate(hass: HomeAssistant):
