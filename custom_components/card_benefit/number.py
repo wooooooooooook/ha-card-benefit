@@ -28,7 +28,7 @@ class ServiceBenefitNumber(NumberEntity):
     _attr_has_entity_name = True
     _attr_native_min_value = 0
     _attr_native_max_value = 1_000_000
-    _attr_native_step = 100
+    _attr_native_step = 1
     _attr_native_unit_of_measurement = "원"
     _attr_mode = NumberMode.BOX
     _attr_icon = "mdi:counter"

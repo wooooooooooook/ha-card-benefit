@@ -186,6 +186,7 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     # transaction (8,700 × 5% = 435), not the transaction amount.
     daily_benefit = _state(hass, entry, "number", "usage_daily_plan")
     assert float(daily_benefit.state) == 435
+    assert daily_benefit.attributes["step"] == 1
     assert daily_benefit.attributes["detected_discount"] == 435
     assert daily_benefit.attributes["manual_discount"] == 0
 
