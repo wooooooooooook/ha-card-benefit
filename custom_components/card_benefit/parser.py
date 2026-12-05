@@ -124,7 +124,15 @@ def parse_message(
     message that does not match returns ``matched=False`` with an ``error``.
     """
     raw = message or ""
-    reference = posted_at or datetime.now(tz)
+    # Card messages contain Korean local time without an offset. Interpret
+    # them in the card timezone even when the notification timestamp is UTC.
+    reference_tz = tz or (posted_at.tzinfo if posted_at else None)
+    reference = posted_at or datetime.now(reference_tz)
+    if reference_tz is not None:
+        if reference.tzinfo is None:
+            reference = reference.replace(tzinfo=reference_tz)
+        else:
+            reference = reference.astimezone(reference_tz)
     text = normalize(raw)
 
     patterns: list[str] = []

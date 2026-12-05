@@ -19,7 +19,9 @@ parse_message:
           multiline: true
     posted_at:
       name: 알림 시각
-      description: 연도와 시간 추론에 쓸 알림 수신 시각. 비우면 현재 시각.
+      description: >-
+        연도와 시간 추론에 쓸 알림 수신 시각. 비우면 현재 시각. 시간대가
+        없으면 KST(Asia/Seoul)로 해석합니다.
       required: false
       selector:
         datetime:

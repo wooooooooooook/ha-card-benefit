@@ -524,8 +524,8 @@ class CardBenefitRuntime:
         posted_at = dt_util.parse_datetime(post_time) if post_time else None
         if posted_at is None:
             posted_at = dt_util.utcnow()
-        elif posted_at.tzinfo is None:
-            posted_at = posted_at.replace(tzinfo=dt_util.UTC)
+        # A timestamp without an offset is card local time; the parser
+        # interprets it in the card timezone rather than assuming UTC.
 
         handled = False
         for slug, profile in self.profiles.items():

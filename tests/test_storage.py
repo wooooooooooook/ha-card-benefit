@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -60,6 +60,20 @@ async def test_store_roundtrip(hass: HomeAssistant):
     assert restored[0].amount == 8700
     assert restored[0].merchant == "스타벅스 강남"
     assert restored[0].categories
+
+
+async def test_legacy_utc_time_is_read_as_kst(hass: HomeAssistant):
+    """A legacy UTC timestamp keeps its Korean wall-clock time."""
+    store = CardBenefitStore(hass, "legacy_time")
+    raw = _sample().to_dict()
+    raw["occurred_at"] = "2026-12-03T16:28:00+00:00"
+    store.data["cards"] = {
+        "shinhan_0330": {"transactions": [raw]},
+    }
+
+    restored = store.transactions("shinhan_0330")
+    assert len(restored) == 1
+    assert restored[0].occurred_at == datetime(2026, 12, 3, 16, 28, tzinfo=KST)
 
 
 async def test_usage_roundtrip(hass: HomeAssistant):

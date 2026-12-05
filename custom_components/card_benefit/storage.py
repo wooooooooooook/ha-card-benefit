@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -11,6 +12,7 @@ from homeassistant.helpers.storage import Store
 
 from .const import DOMAIN, STORAGE_VERSION
 from .models import Transaction
+from .profile import KST
 
 FINGERPRINT_LIMIT = 200
 
@@ -79,8 +81,28 @@ class CardBenefitStore:
         for item in items:
             if not isinstance(item, dict):
                 continue
+
+            data = dict(item)
+            occurred = data.get("occurred_at")
+            if isinstance(occurred, str):
+                try:
+                    moment = datetime.fromisoformat(occurred)
+                except ValueError:
+                    pass
+                else:
+                    # Older versions attached the UTC notification offset to
+                    # the Korean wall-clock time in the message. Keep that
+                    # wall time and read it as KST instead.
+                    if (
+                        moment.tzinfo is not None
+                        and moment.utcoffset() == timedelta(0)
+                    ):
+                        data["occurred_at"] = moment.replace(
+                            tzinfo=KST
+                        ).isoformat()
+
             try:
-                transactions.append(Transaction.from_dict(item))
+                transactions.append(Transaction.from_dict(data))
             except (KeyError, TypeError, ValueError):
                 continue
         return transactions

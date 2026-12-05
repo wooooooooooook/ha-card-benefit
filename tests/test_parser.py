@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 import pytest
 
@@ -39,6 +39,30 @@ def test_real_shinhan_sample():
     assert parsed.cancelled is False
     assert parsed.occurred_at == datetime(2026, 12, 3, 16, 28, tzinfo=KST)
     assert "hospital" in parsed.categories
+
+
+def test_message_time_uses_card_timezone():
+    """A UTC notification timestamp does not turn KST card time into UTC."""
+    parsed = parser.parse_message(
+        SAMPLE_SHINHAN,
+        posted_at=datetime(2026, 12, 5, 0, 0, tzinfo=timezone.utc),
+        tz=KST,
+    )
+
+    assert parsed.ok
+    assert parsed.occurred_at == datetime(2026, 12, 3, 16, 28, tzinfo=KST)
+
+
+def test_naive_notification_time_uses_card_timezone():
+    """A timestamp without an offset is interpreted as card local time."""
+    parsed = parser.parse_message(
+        SAMPLE_SHINHAN,
+        posted_at=datetime(2026, 12, 5, 9, 0),
+        tz=KST,
+    )
+
+    assert parsed.ok
+    assert parsed.occurred_at == datetime(2026, 12, 3, 16, 28, tzinfo=KST)
 
 
 def test_real_shinhan_sample_with_typo_date():
