@@ -27,7 +27,7 @@ from homeassistant.helpers.event import (
 )
 from homeassistant.util import dt as dt_util
 
-from . import builder, categories, engine, parser, periods
+from . import builder, categories, engine, parser, periods, presets
 from .const import (
     CONF_DETECT_KEYWORDS,
     CONF_DETAILED_SENSORS,
@@ -160,6 +160,9 @@ class CardBenefitRuntime:
         self.states: dict[str, engine.CardState] = {}
         self.unparsed: dict[str, int] = {}
         self.last_errors: dict[str, str] = {}
+        # The category mappings a card was configured with, kept apart from the
+        # mappings learned at runtime so learning can be rebuilt from scratch.
+        self._base_category_overrides: dict[str, dict[str, list[str]]] = {}
         self._listeners: list[Callable[[], None]] = []
         self._unsubs: list[Callable[[], None]] = []
         self._limit_flags: dict[str, bool] = {}
@@ -169,14 +172,23 @@ class CardBenefitRuntime:
         await self.store.async_load()
         self.profiles = {}
         self.subentry_ids = {}
+        self._base_category_overrides = {}
         for subentry in self.entry.subentries.values():
             if subentry.subentry_type != SUBENTRY_TYPE_CARD:
                 continue
             slug = str(subentry.data["slug"])
             profile = build_profile(subentry)
-            self._merge_learned_categories(profile)
+            self._base_category_overrides[slug] = {
+                category: list(keywords)
+                for category, keywords in profile.category_overrides.items()
+            }
             self.profiles[slug] = profile
             self.subentry_ids[slug] = subentry.subentry_id
+
+        # Learned mappings are merged after every profile exists, so a card
+        # group shares what any of its cards learned.
+        for profile in self.profiles.values():
+            self._merge_learned_categories(profile)
 
         self.async_recompute(notify=False)
 
@@ -376,29 +388,45 @@ class CardBenefitRuntime:
         return benefit
 
     def _merge_learned_categories(self, profile: CardProfile) -> None:
-        """Merge the learned merchant mappings into a card profile."""
-        for category, keywords in self.store.category_overrides(
-            profile.slug
-        ).items():
-            merged = list(profile.category_overrides.get(category, []))
-            for keyword in keywords:
-                if keyword not in merged:
-                    merged.append(keyword)
-            profile.category_overrides[category] = merged
+        """Rebuild a card profile's categories from its rules and the store.
+
+        The configured rules are the base, so a merchant moved to another
+        category in the panel does not stay mapped to the old one. Mappings
+        learned by any card of the same group apply to all of them.
+        """
+        base = self._base_category_overrides.get(
+            profile.slug, profile.category_overrides
+        )
+        merged: dict[str, list[str]] = {
+            category: list(keywords) for category, keywords in base.items()
+        }
+        for member in self.group_members(profile):
+            for category, keywords in self.store.category_overrides(member).items():
+                values = merged.setdefault(category, [])
+                folded = {item.casefold() for item in values}
+                for keyword in keywords:
+                    if keyword.casefold() not in folded:
+                        values.append(keyword)
+                        folded.add(keyword.casefold())
+        profile.category_overrides = merged
 
     def _learn_categories(
         self, slug: str, merchant: str, chosen: tuple[str, ...]
     ) -> None:
-        """Remember a manually chosen category for the merchant."""
+        """Remember a manually chosen category for the merchant.
+
+        An empty choice forgets the merchant, so clearing every category also
+        removes the mapping that was learned for it before.
+        """
         profile = self.profiles[slug]
-        for category in chosen:
-            self.store.learn_category(slug, category, merchant)
-        for category, keywords in self.store.category_overrides(slug).items():
-            merged = list(profile.category_overrides.get(category, []))
-            for keyword in keywords:
-                if keyword not in merged:
-                    merged.append(keyword)
-            profile.category_overrides[category] = merged
+        if chosen:
+            for category in chosen:
+                self.store.learn_category(slug, category, merchant)
+        else:
+            self.store.forget_category(slug, merchant)
+
+        for member in self.group_members(profile):
+            self._merge_learned_categories(self.profiles[member])
 
     def benefit_index(self, slug: str) -> dict[str, dict[str, Any]]:
         """Return the evaluated benefit of every ledger transaction.
@@ -536,7 +564,9 @@ class CardBenefitRuntime:
         kept = [
             transaction
             for transaction in transactions
-            if transaction.occurred_at >= cutoff
+            # A manual spend correction can point at an older month than the
+            # keep window; it is small and must not vanish with the trimming.
+            if transaction.manual or transaction.occurred_at >= cutoff
         ]
         self.store.set_transactions(slug, kept[-self.max_transactions :])
 
@@ -775,47 +805,79 @@ class CardBenefitRuntime:
     ) -> bool:
         """Replace the editable tags and categories of a transaction."""
         transactions = self.store.transactions(slug)
-        for transaction in transactions:
-            if transaction.id != transaction_id:
+        target = next(
+            (
+                transaction
+                for transaction in transactions
+                if transaction.id == transaction_id
+            ),
+            None,
+        )
+        if target is None:
+            return False
+
+        merged = set(target.tags) - CHANNEL_TAGS - FLAG_TAGS
+        if tags is not None:
+            merged.update(set(tags) & FLAG_TAGS)
+        else:
+            merged.update(set(target.tags) & FLAG_TAGS)
+        if channel is not None:
+            if channel in CHANNEL_TAGS:
+                merged.add(channel)
+        else:
+            merged.update(set(target.tags) & CHANNEL_TAGS)
+        target.tags = merged
+
+        chosen: tuple[str, ...] | None = None
+        if categories is not None:
+            chosen = tuple(dict.fromkeys(str(item) for item in categories))
+            target.categories = chosen
+            for other in transactions:
+                if other is target:
+                    continue
+                if other.merchant.casefold() != target.merchant.casefold():
+                    continue
+                if "adjustment" in other.tags:
+                    continue
+                other.categories = chosen
+
+        self.store.set_transactions(slug, transactions)
+
+        if chosen is not None and target.merchant and "adjustment" not in target.tags:
+            self._learn_categories(slug, target.merchant, chosen)
+            self._apply_category_to_group(slug, target.merchant, chosen)
+
+        self.async_recompute()
+        self.store.async_save()
+        return True
+
+    def _apply_category_to_group(
+        self, slug: str, merchant: str, chosen: tuple[str, ...]
+    ) -> None:
+        """Apply a chosen category to the same merchant in the card group."""
+        profile = self.profiles.get(slug)
+        if profile is None or not profile.group:
+            return
+
+        folded = merchant.casefold().strip()
+        if not folded:
+            return
+        for member in self.group_members(profile):
+            if member == slug:
                 continue
-
-            merged = set(transaction.tags) - CHANNEL_TAGS - FLAG_TAGS
-            if tags is not None:
-                merged.update(set(tags) & FLAG_TAGS)
-            else:
-                merged.update(set(transaction.tags) & FLAG_TAGS)
-            if channel is not None:
-                if channel in CHANNEL_TAGS:
-                    merged.add(channel)
-            else:
-                merged.update(set(transaction.tags) & CHANNEL_TAGS)
-            transaction.tags = merged
-
-            if categories is not None:
-                chosen = tuple(
-                    dict.fromkeys(str(item) for item in categories)
-                )
-                transaction.categories = chosen
-                if (
-                    transaction.merchant
-                    and "adjustment" not in transaction.tags
-                ):
-                    self._learn_categories(slug, transaction.merchant, chosen)
-                    folded = transaction.merchant.casefold()
-                    for other in transactions:
-                        if other.id == transaction.id:
-                            continue
-                        if other.merchant.casefold() != folded:
-                            continue
-                        if "adjustment" in other.tags:
-                            continue
-                        other.categories = chosen
-
-            self.store.set_transactions(slug, transactions)
-            self.async_recompute()
-            self.store.async_save()
-            return True
-        return False
+            items = self.store.transactions(member)
+            changed = False
+            for other in items:
+                if other.merchant.casefold().strip() != folded:
+                    continue
+                if "adjustment" in other.tags:
+                    continue
+                if other.categories == chosen:
+                    continue
+                other.categories = chosen
+                changed = True
+            if changed:
+                self.store.set_transactions(member, items)
 
     async def async_tag_transaction(
         self, slug: str, transaction_id: str, tags: Iterable[str]
@@ -859,7 +921,11 @@ class CardBenefitRuntime:
             manual=True,
         )
 
-        transactions = self.store.transactions(slug)
+        transactions = [
+            item
+            for item in self.store.transactions(slug)
+            if item.id != transaction.id
+        ]
         transactions.append(transaction)
         self._write_ledger(slug, transactions)
         self.async_recompute()

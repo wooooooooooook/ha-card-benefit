@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
+import pytest
+
 from custom_components.card_benefit import engine
 from tests.fixtures import KST, NOW, make_profile, tx
 
@@ -391,3 +393,210 @@ def test_quote_reports_unmatched_merchant():
     assert result["discount"] == 0
     assert result["eligible"] is False
     assert "reason" in result
+
+
+def test_manual_benefit_reduces_remaining_and_spendable():
+    """A benefit correction consumes the service limit like real usage."""
+    profile = make_profile()
+    state = engine.evaluate(
+        profile,
+        [previous_spend(), tx(8_700, at(3, 16), "서울아동병원")],
+        NOW,
+        manual_benefit={"daily_plan": 1_180},
+    )
+
+    daily_plan = state.services["daily_plan"]
+    # 8,700 won at 5% is 435 won detected, and the owner entered the actual
+    # 1,615 won consumption of the benefit limit.
+    assert daily_plan.detected_discount == 435
+    assert daily_plan.discount == 1_615
+    assert daily_plan.used == 1_615
+    assert daily_plan.remaining == 23_385
+    # The service uses its best area rate (10%), the living area its own 5%.
+    assert daily_plan.spendable == pytest.approx(233_850)
+    assert daily_plan.areas["living"].spendable == pytest.approx(467_700)
+    assert state.month_benefit == 1_615
+    assert state.month_benefit_remaining == 48_385
+
+
+def test_manual_benefit_negative_correction_lowers_usage():
+    """Entering less than the detected discount lowers the reported usage."""
+    profile = make_profile()
+    state = engine.evaluate(
+        profile,
+        [previous_spend(), tx(8_700, at(3, 16), "서울아동병원")],
+        NOW,
+        manual_benefit={"daily_plan": -435},
+    )
+
+    daily_plan = state.services["daily_plan"]
+    assert daily_plan.detected_discount == 435
+    assert daily_plan.discount == 0
+    assert daily_plan.used == 0
+    assert daily_plan.remaining == 25_000
+    assert state.month_benefit == 0
+
+
+def test_manual_benefit_is_clamped_to_the_service_limit():
+    """A correction above the limit never pushes usage or remaining past it."""
+    profile = make_profile()
+    state = engine.evaluate(
+        profile,
+        [previous_spend(), tx(8_700, at(3, 16), "서울아동병원")],
+        NOW,
+        manual_benefit={"daily_plan": 30_000},
+    )
+
+    daily_plan = state.services["daily_plan"]
+    assert daily_plan.limit == 25_000
+    assert daily_plan.used == 25_000
+    assert daily_plan.remaining == 0
+    assert daily_plan.spendable == 0
+    assert daily_plan.areas["living"].spendable == 0
+    assert state.month_benefit == 25_000
+
+
+def test_manual_usage_and_benefit_are_combined():
+    """The spend offset and the benefit offset both consume the limit."""
+    profile = make_profile()
+    state = engine.evaluate(
+        profile,
+        [previous_spend(), tx(5_000, at(2, 8), "스타벅스 강남")],
+        NOW,
+        manual_usage={"time_plan": 2_000},
+        manual_benefit={"time_plan": 500},
+    )
+
+    time_plan = state.services["time_plan"]
+    assert time_plan.manual_used == 2_000
+    assert time_plan.manual_discount == 500
+    assert time_plan.used == 3_000
+    assert time_plan.remaining == 7_000
+    assert time_plan.spendable == pytest.approx(70_000)
+
+
+def test_service_remaining_is_capped_by_the_monthly_cap():
+    """The integrated monthly cap limits each service's remaining benefit."""
+    tiers = [
+        {
+            "min_spend": 0,
+            "limits": {
+                "time_plan": 0,
+                "daily_plan": 0,
+                "monthly_plan": 0,
+                "movie": 0,
+            },
+            "monthly_cap": 0,
+            "reward": 0,
+        },
+        {
+            "min_spend": 400_000,
+            "limits": {
+                "time_plan": 10_000,
+                "daily_plan": 25_000,
+                "monthly_plan": 10_000,
+                "movie": 5_000,
+            },
+            "monthly_cap": 5_000,
+            "reward": 0,
+        },
+    ]
+    profile = make_profile(tiers=tiers)
+    state = engine.evaluate(
+        profile,
+        [previous_spend(), tx(8_700, at(3, 16), "서울아동병원")],
+        NOW,
+    )
+
+    assert state.month_benefit == 435
+    assert state.month_benefit_remaining == 4_565
+    daily_plan = state.services["daily_plan"]
+    assert daily_plan.limit == 25_000
+    assert daily_plan.remaining == 4_565
+    assert daily_plan.spendable == pytest.approx(45_650)
+    assert daily_plan.areas["living"].spendable == pytest.approx(91_300)
+    # A service that has not spent anything is capped as well.
+    assert state.services["time_plan"].remaining == 4_565
+    assert state.services["time_plan"].spendable == pytest.approx(45_650)
+
+
+def test_exhausted_monthly_cap_zeroes_every_service():
+    """Once the monthly cap is used up no service can pay out more."""
+    tiers = [
+        {
+            "min_spend": 0,
+            "limits": {
+                "time_plan": 0,
+                "daily_plan": 0,
+                "monthly_plan": 0,
+                "movie": 0,
+            },
+            "monthly_cap": 0,
+            "reward": 0,
+        },
+        {
+            "min_spend": 400_000,
+            "limits": {
+                "time_plan": 10_000,
+                "daily_plan": 25_000,
+                "monthly_plan": 10_000,
+                "movie": 5_000,
+            },
+            "monthly_cap": 500,
+            "reward": 0,
+        },
+    ]
+    profile = make_profile(tiers=tiers)
+    state = engine.evaluate(
+        profile,
+        [previous_spend(), tx(20_000, at(3, 16), "서울아동병원")],
+        NOW,
+    )
+
+    assert state.month_benefit == 500
+    assert state.month_benefit_remaining == 0
+    daily_plan = state.services["daily_plan"]
+    assert daily_plan.remaining == 0
+    assert daily_plan.spendable == 0
+    assert daily_plan.areas["living"].spendable == 0
+    assert state.services["movie"].remaining == 0
+
+
+def test_quote_doubles_the_rate_only_before_plan_day_use():
+    """A second Plan Day purchase of the same service gets the normal rate."""
+    profile = make_profile()
+    ledger = [previous_spend(400_000)]
+    candidate = tx(5_000, at(1, 12), "김밥천국", id="candidate")
+
+    first = engine.quote(profile, ledger, candidate, NOW)
+
+    assert first["rate"] == pytest.approx(0.2)
+    assert first["plan_day"] is True
+    assert first["discount"] == 1_000
+
+    used_cafe = tx(5_000, at(1, 8), "스타벅스")
+    second = engine.quote(profile, [*ledger, used_cafe], candidate, NOW)
+
+    assert second["rate"] == pytest.approx(0.1)
+    assert second["plan_day"] is False
+    assert second["discount"] == 500
+
+
+def test_quote_remaining_includes_the_manual_benefit():
+    """A quote reports the remaining limit after the correction."""
+    profile = make_profile()
+    ledger = [previous_spend(), tx(8_700, at(3, 16), "서울아동병원")]
+    candidate = tx(20_000, at(5, 12), "이마트", id="candidate")
+
+    result = engine.quote(
+        profile,
+        ledger,
+        candidate,
+        NOW,
+        manual_benefit={"daily_plan": 1_180},
+    )
+
+    assert result["service"] == "daily_plan"
+    assert result["discount"] == 2_000
+    assert result["remaining"] == 25_000 - 1_615 - 2_000
+    assert result["spendable"] == pytest.approx(213_850)

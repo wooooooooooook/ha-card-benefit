@@ -200,22 +200,43 @@ class CardBenefitStore:
     def learn_category(self, slug: str, category: str, merchant: str) -> None:
         """Map a merchant to a category, replacing its learned mappings."""
         keyword = merchant.strip()
-        if not keyword or not category:
+        if not keyword:
+            return
+        self.forget_category(slug, keyword)
+        if not category:
             return
 
         overrides = self.category_overrides(slug)
-        folded = keyword.casefold()
-        for name, keywords in list(overrides.items()):
-            remaining = [item for item in keywords if item.casefold() != folded]
-            if remaining:
-                overrides[name] = remaining
-            else:
-                overrides.pop(name)
-        if all(
-            item.casefold() != folded for item in overrides.get(category, [])
-        ):
-            overrides.setdefault(category, []).append(keyword)
+        values = [item for item in overrides.get(category, []) if item.strip()]
+        values.append(keyword)
+        overrides[category] = values
         self.data["category_overrides"][slug] = overrides
+
+    def forget_category(self, slug: str, merchant: str) -> None:
+        """Drop every learned mapping of a merchant, keeping other keywords."""
+        keyword = merchant.strip()
+        if not keyword:
+            return
+        raw = self.data["category_overrides"].get(slug)
+        if not isinstance(raw, dict):
+            return
+
+        folded = keyword.casefold()
+        overrides: dict[str, list[str]] = {}
+        for category, keywords in raw.items():
+            if not isinstance(keywords, list):
+                continue
+            remaining = [
+                str(item)
+                for item in keywords
+                if str(item).strip() and str(item).casefold() != folded
+            ]
+            if remaining:
+                overrides[str(category)] = remaining
+        if overrides:
+            self.data["category_overrides"][slug] = overrides
+        else:
+            self.data["category_overrides"].pop(slug, None)
 
     def has_fingerprint(self, value: str) -> bool:
         """Return True when a notification was already processed."""

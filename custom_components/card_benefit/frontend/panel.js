@@ -436,6 +436,15 @@ class CardBenefitPanel extends HTMLElement {
         .stat > span { display: block; color: var(--secondary-text-color); font-size: 12px; }
         .stat strong { display: block; margin: 6px 0 3px; font-size: 22px; font-weight: 500; }
         .stat small { display: block; color: var(--secondary-text-color); font-size: 12px; line-height: 1.4; }
+        .stat .adjust { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; }
+        .stat .adjust input {
+          font: inherit; color: var(--primary-text-color); min-width: 0;
+          background: var(--secondary-background-color); border: 1px solid var(--divider-color);
+          border-radius: 8px; padding: 6px 8px; font-size: 12px;
+        }
+        .stat .adjust input#adjust-amount { width: 96px; }
+        .stat .adjust input#adjust-month { width: 118px; }
+        .stat .adjust button { padding: 6px 10px; font-size: 12px; }
         .section-head { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: baseline; margin: 24px 0 12px; }
         .section-head h2 { font-size: 18px; font-weight: 500; margin: 0; }
         .section-head span { color: var(--secondary-text-color); font-size: 12px; }
@@ -527,7 +536,13 @@ class CardBenefitPanel extends HTMLElement {
                           qualified ? "충족" : "미달"
                         }`
                       : "실적 구간 없음"
-                  }${assumed ? " · 추정" : ""}</small></div>
+                  }${assumed ? " · 추정" : ""}</small>
+                    <form class="adjust" id="adjust-spend">
+                      <input id="adjust-amount" type="number" inputmode="numeric" placeholder="금액" aria-label="전월 실적 보정 금액">
+                      <input id="adjust-month" type="month" aria-label="보정할 월 (비우면 전월)">
+                      <button type="submit">보정</button>
+                    </form>
+                  </div>
                   <div class="stat"><span>이번 달 혜택 거래</span><strong>${transactions.toLocaleString(
                     "ko-KR"
                   )}건</strong><small>${escapeHtml(lastText)}</small></div>
@@ -572,7 +587,41 @@ class CardBenefitPanel extends HTMLElement {
         await this._loadRules();
       });
     }
+    const adjust = this.shadowRoot.getElementById("adjust-spend");
+    if (adjust) {
+      adjust.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        await this._adjustSpend();
+      });
+    }
     this._attachTabs();
+  }
+
+  async _adjustSpend() {
+    const amountInput = this.shadowRoot.getElementById("adjust-amount");
+    const monthInput = this.shadowRoot.getElementById("adjust-month");
+    const amount = Number(amountInput?.value || 0);
+    const month = String(monthInput?.value || "").trim();
+    if (!this._card) return;
+    if (!Number.isFinite(amount) || amount === 0) {
+      this._status = "보정할 금액을 입력하세요. (음수는 차감)";
+      this._render();
+      return;
+    }
+
+    try {
+      await this._hass.callService("card_benefit", "adjust_spend", {
+        card: this._card,
+        amount,
+        ...(month ? { month } : {}),
+      });
+      this._status = `${this._won(amount)} 전월 실적 보정을 ${
+        month || "전월"
+      }에 추가했습니다.`;
+    } catch (err) {
+      this._status = `보정 실패: ${err.message || err}`;
+    }
+    await this._loadOverview();
   }
 
   _render() {
@@ -669,7 +718,7 @@ class CardBenefitPanel extends HTMLElement {
           <select id="card">${options}</select>
           <button id="refresh">새로고침</button>
         </div>
-        <p class="hint">행을 선택해 채널·태그·카테고리를 바꿉니다. 카테고리를 바꾸면 가맹점 자동 분류 대신 이 거래에만 적용됩니다.</p>
+        <p class="hint">행을 선택해 채널·태그·카테고리를 바꿉니다. 카테고리를 바꾸면 같은 가맹점 거래에 함께 적용되고, 그 가맹점은 이후 알림에서도 그 카테고리로 분류됩니다.</p>
         <div class="status">${escapeHtml(this._status)}</div>
         ${
           this._cards.length
