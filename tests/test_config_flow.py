@@ -193,30 +193,26 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     benefit = _state(hass, entry, "sensor", "month_benefit")
     assert float(benefit.state) == 435
 
-    # A missed previous-month transaction can be typed into the number entity
-    # and is added to the detected previous-month spend.
-    number = _state(
-        hass, entry, "number", "previous_month_missing_spend"
-    )
-    assert float(number.state) == 0
+    # A missed notification can be pasted into the card's text entity.
+    text = _state(hass, entry, "text", "missing_message")
+    assert text.state == ""
 
+    message = (
+        "신한카드(0330)승인 김*욱 8,700원(일시불) "
+        "12/06 09:00 서울아동병원 누적593,854원"
+    )
     await hass.services.async_call(
-        "number",
+        "text",
         "set_value",
-        {"entity_id": number.entity_id, "value": 300_000},
+        {"entity_id": text.entity_id, "value": message},
         blocking=True,
     )
     await hass.async_block_till_done()
 
-    assert float(
-        _state(
-            hass, entry, "number", "previous_month_missing_spend"
-        ).state
-    ) == 300_000
-    previous = _state(hass, entry, "sensor", "previous_month_spend")
-    assert float(previous.state) == 1_200_000
-    assert previous.attributes["tier_min_spend"] == 1_200_000
-    assert previous.attributes["assumed"] is False
+    text = _state(hass, entry, "text", "missing_message")
+    assert text.state == message
+    benefit = _state(hass, entry, "sensor", "month_benefit")
+    assert float(benefit.state) == 870
 
 
 async def test_invalid_slug_and_duplicate(hass: HomeAssistant):

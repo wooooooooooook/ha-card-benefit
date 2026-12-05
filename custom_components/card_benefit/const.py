@@ -8,7 +8,7 @@ DOMAIN: Final = "card_benefit"
 NAME: Final = "Card Benefit"
 VERSION: Final = "0.1.3"
 
-PLATFORMS: Final = ["sensor", "number"]
+PLATFORMS: Final = ["sensor", "text"]
 
 # Config entry data / options.
 CONF_SOURCE_ENTITY: Final = "source_entity"
