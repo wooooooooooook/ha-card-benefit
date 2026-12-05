@@ -52,9 +52,9 @@ from .const import (
     SUBENTRY_TYPE_CARD,
     VERSION,
 )
-from .group import CardBenefitRegistry, CardLookup
 from .models import CHANNEL_OFFLINE, CardProfile, Transaction
 from .profile import build_profile, matches_card
+from .registry import CardBenefitRegistry, CardLookup
 from .storage import CardBenefitStore, fingerprint
 
 _LOGGER = logging.getLogger(__name__)

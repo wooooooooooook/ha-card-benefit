@@ -24,7 +24,7 @@ from custom_components.card_benefit import (
     _ws_update_transaction,
 )
 from custom_components.card_benefit.const import DOMAIN
-from custom_components.card_benefit.group import CardBenefitRegistry
+from custom_components.card_benefit.registry import CardBenefitRegistry
 from tests.fixtures import KST, NOW, card_data
 
 GROUP = "디스카운트플러스"
