@@ -254,6 +254,7 @@ class PreviousMonthSensor(CardBenefitEntity):
                 "tier_min_spend": state.tier_min_spend,
                 "tier_index": state.tier_index,
                 "qualified": state.qualified,
+                "assumed": state.previous_month_assumed,
                 "reward": state.reward,
                 "transit_type": self._profile.transit_type,
                 "registered_month": self._profile.registered_month,

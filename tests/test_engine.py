@@ -18,14 +18,36 @@ def previous_spend(amount: float = 900_000, merchant: str = "이마트") -> obje
     return tx(amount, at(20, 12, month=11), merchant)
 
 
-def test_no_previous_spend_has_no_benefit():
-    """Below the first tier nothing is discounted."""
+def test_missing_previous_spend_assumes_the_minimum_tier():
+    """Without any previous-month data the minimum tier is assumed."""
     state = engine.evaluate(make_profile(), [tx(8700, at(2), "스타벅스 강남")], NOW)
 
-    assert state.previous_month_spend == 0
-    assert state.month_benefit == 0
-    assert state.month_benefit_limit == 0
+    assert state.previous_month_spend == 400_000
+    assert state.previous_month_assumed is True
+    assert state.tier_min_spend == 400_000
+    # The 40-80 tier only unlocks a 5,000 won Time Plan limit, so the
+    # 8,700 won cafe purchase is truncated to 500 won.
+    assert state.month_benefit == 500
+    assert state.month_benefit_limit == 30_000
+    assert state.services["time_plan"].limit == 5_000
+    assert state.services["time_plan"].areas["cafe"].used_spend == 5_000
+
+
+def test_previous_month_data_below_the_minimum_is_used_as_is():
+    """Real previous-month data disables the minimum tier assumption."""
+    state = engine.evaluate(
+        make_profile(),
+        [
+            tx(100_000, at(20, 12, month=11), "이마트"),
+            tx(8_700, at(2), "스타벅스 강남"),
+        ],
+        NOW,
+    )
+
+    assert state.previous_month_spend == 100_000
+    assert state.previous_month_assumed is False
     assert state.tier_min_spend == 0
+    assert state.month_benefit == 0
 
 
 def test_cafe_discount_with_tier_limit():
@@ -146,6 +168,7 @@ def test_tax_is_excluded_from_spend_and_discount():
     state = engine.evaluate(profile, [tx(500_000, at(20, 12, 11), "국세청")], NOW)
 
     assert state.previous_month_spend == 0
+    assert state.previous_month_assumed is False
     assert state.month_benefit == 0
 
 

@@ -106,6 +106,7 @@ class CardState:
     discounts: list[dict[str, Any]] = field(default_factory=list)
     skipped: list[dict[str, Any]] = field(default_factory=list)
     last_transaction: dict[str, Any] | None = None
+    previous_month_assumed: bool = False
 
     @property
     def benefit_rate(self) -> float:
@@ -290,6 +291,52 @@ def previous_month_spend(
     return total
 
 
+def minimum_tier_spend(profile: CardProfile) -> float:
+    """Return the lowest previous-month spend that unlocks a benefit."""
+    values = [
+        tier.min_spend for tier in profile.tiers if tier.min_spend > 0
+    ]
+    return min(values) if values else 0.0
+
+
+def _has_previous_month_data(
+    profile: CardProfile,
+    transactions: Iterable[Transaction],
+    now: datetime,
+    tz: tzinfo,
+) -> bool:
+    """Return True when the previous month has any transaction at all.
+
+    Without previous-month data (for example the first month after the
+    integration was installed) the tier spend cannot be known. The caller then
+    assumes the minimum tier instead of dropping to no benefits.
+    """
+    start, end = periods.previous_month_bounds(now, tz)
+    for transaction in transactions:
+        if transaction.occurred_at is None:
+            continue
+        day = periods.local_date(transaction.occurred_at, tz)
+        if start <= day <= end:
+            return True
+
+    if profile.transit_type != "physical":
+        return False
+
+    # A physical transit card is billed two months late, so transit usage of
+    # two months ago is the only previous-month data it can have.
+    today = periods.local_date(now, tz)
+    transit_start, transit_end = periods.month_bounds(
+        periods.add_months(today.replace(day=1), -2)
+    )
+    for transaction in transactions:
+        if "transit" not in transaction.categories:
+            continue
+        day = periods.local_date(transaction.occurred_at, tz)
+        if transit_start <= day <= transit_end:
+            return True
+    return False
+
+
 def _spendable(area: Area, remaining: float) -> float:
     """Return how much can still be spent before an area limit runs out."""
     if remaining <= 0:
@@ -325,6 +372,16 @@ def evaluate(
         group_ledger.sort(key=lambda item: (item.occurred_at, item.id))
 
     previous_spend = previous_month_spend(profile, group_ledger, now, tz)
+    assumed = False
+    if not _has_previous_month_data(profile, group_ledger, now, tz):
+        minimum = minimum_tier_spend(profile)
+        if minimum > 0:
+            # The integration cannot know the previous month before it was
+            # installed, so assume the minimum qualifying spend rather than
+            # showing no benefits at all.
+            previous_spend = minimum
+            assumed = True
+
     if profile.registered_month:
         grace_key = periods.shift_month_key(profile.registered_month[:7], 1)
         current_key = periods.month_key(periods.local_date(now, tz))
@@ -571,6 +628,7 @@ def evaluate(
         discounts=discounts,
         skipped=skipped,
         last_transaction=last_transaction,
+        previous_month_assumed=assumed,
     )
 
 
