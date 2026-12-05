@@ -176,11 +176,26 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     assert daily_benefit.attributes["used"] == 8_700
     assert daily_benefit.attributes["remaining"] == 16_300
 
-    # The hospital already consumed 8,700 of the Daily Plan limit, but the
-    # manual correction input is a separate amount and stays at 0.
+    # The number input shows the actual used total, including the hospital
+    # transaction, so entering the same value does not double count it.
     daily_usage = _state(hass, entry, "number", "usage_daily_plan")
-    assert float(daily_usage.state) == 0
+    assert float(daily_usage.state) == 8_700
     assert daily_usage.attributes["detected_used"] == 8_700
+    assert daily_usage.attributes["manual_used"] == 0
+
+    # Entering the detected total again keeps the same total and benefit.
+    await hass.services.async_call(
+        "number",
+        "set_value",
+        {"entity_id": daily_usage.entity_id, "value": 8_700},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+    daily_usage = _state(hass, entry, "number", "usage_daily_plan")
+    assert float(daily_usage.state) == 8_700
+    assert daily_usage.attributes["manual_used"] == 0
+    benefit = _state(hass, entry, "sensor", "month_benefit")
+    assert float(benefit.state) == 435
 
     previous = _state(hass, entry, "sensor", "previous_month_spend")
     assert float(previous.state) == 900_000
@@ -256,7 +271,7 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     assert device is not None
     assert card.subentry_id in device.config_entries_subentries[entry.entry_id]
 
-    # Manual correction is an additional amount on top of detected usage.
+    # The number input is the actual used total of the service.
     assert float(usage.state) == 0
     await hass.services.async_call(
         "number",

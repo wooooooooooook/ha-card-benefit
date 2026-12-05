@@ -16,12 +16,11 @@ USAGE_SERVICES = ("time_plan", "daily_plan", "monthly_plan")
 
 
 class ServiceUsageNumber(NumberEntity):
-    """The manual usage correction of one service, entered by hand.
+    """The actual used amount of one service, entered by hand.
 
-    Detected transactions already consume the limit, so this value is only
-    the extra amount added on top of them. The sensor's ``used`` attribute
-    holds the actual total, and this entity stays at 0 until the user adds
-    a correction.
+    The value includes the detected transactions. Changing it stores the
+    difference from the detected usage as an offset, so setting the value
+    back to the detected amount does not count the usage twice.
     """
 
     _attr_should_poll = False
@@ -48,7 +47,7 @@ class ServiceUsageNumber(NumberEntity):
         self._runtime = runtime
         self._slug = slug
         self._service_id = service_id
-        self._attr_name = f"{name} 수동 보정 한도"
+        self._attr_name = f"{name} 실제 사용 한도"
         self._attr_unique_id = f"{entry_id}_{slug}_usage_{service_id}"
         self._attr_device_info = _device_info(entry_id, profile)
 
@@ -65,16 +64,16 @@ class ServiceUsageNumber(NumberEntity):
 
     @property
     def native_value(self) -> float:
-        """Return the manual usage offset of the service."""
+        """Return the actual used total of the service."""
         state = self._runtime.state(self._slug)
         if state is None:
             return 0
         service = state.services.get(self._service_id)
-        return 0 if service is None else service.manual_used
+        return 0 if service is None else service.used
 
     @property
     def extra_state_attributes(self) -> dict[str, float]:
-        """Return the detected and total usage for reference."""
+        """Return the detected usage and the stored correction."""
         state = self._runtime.state(self._slug)
         if state is None:
             return {}
@@ -83,11 +82,12 @@ class ServiceUsageNumber(NumberEntity):
             return {}
         return {
             "detected_used": max(0.0, service.used - service.manual_used),
+            "manual_used": service.manual_used,
             "used": service.used,
         }
 
     async def async_set_native_value(self, value: float) -> None:
-        """Store an additional manual usage amount."""
+        """Store the actual used total of the service."""
         await self._runtime.async_set_service_usage(
             self._slug, self._service_id, value
         )

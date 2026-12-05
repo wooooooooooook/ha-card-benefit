@@ -362,15 +362,21 @@ class CardBenefitRuntime:
     async def async_set_service_usage(
         self, slug: str, service_id: str, amount: float
     ) -> None:
-        """Add a manual usage correction to a service limit.
+        """Correct the actual used total of a service limit.
 
-        Detected transactions already consume the limit, so this value is
-        only the additional amount. The service sensor exposes the actual
-        total in its ``used`` attribute.
+        The entered value includes detected transactions. The difference
+        from the detected usage is stored as an offset, so entering the
+        detected total again does not count it twice.
         """
         profile = self.profiles[slug]
         period = self._period(profile)
-        offset = max(0.0, float(amount))
+        state = self.state(slug)
+        detected = 0.0
+        if state is not None:
+            service = state.services.get(service_id)
+            if service is not None:
+                detected = max(0.0, service.used - service.manual_used)
+        offset = max(0.0, float(amount) - detected)
         self.store.set_usage(slug, period.key, service_id, offset)
         if len(self.group_members(profile)) > 1:
             # A number is only created for the group's primary card, so its
