@@ -367,7 +367,11 @@ class CardBenefitPanel extends HTMLElement {
     const lastText = last
       ? `${escapeHtml(last.merchant || "-")} · ${this._won(
           last.amount
-        )} · ${escapeHtml(formatTime(last.occurred_at))}`
+        )} · ${escapeHtml(formatTime(last.occurred_at))}${
+          last.benefit !== undefined
+            ? ` · 혜택 ${this._won(last.benefit)}`
+            : ""
+        }`
       : "아직 거래가 없습니다.";
     const services = Object.values(card?.services || {});
     const serviceCards = services
@@ -602,6 +606,7 @@ class CardBenefitPanel extends HTMLElement {
           <td>${escapeHtml(formatTime(tx.occurred_at))}</td>
           <td>${escapeHtml(tx.merchant)}</td>
           <td class="amount">${Number(tx.amount || 0).toLocaleString("ko-KR")}원</td>
+          <td class="amount benefit">${this._won(tx.benefit)}</td>
           <td>${escapeHtml(categories) || "-"}</td>
           <td>${escapeHtml(this._summary(tx))}</td>
         </tr>`;
@@ -642,6 +647,7 @@ class CardBenefitPanel extends HTMLElement {
         tbody tr:hover { background: var(--secondary-background-color); }
         tbody tr.selected { background: var(--secondary-background-color); }
         .amount { text-align: right; white-space: nowrap; }
+        .benefit { color: var(--success-color, #43a047); font-weight: 500; }
         .empty { padding: 24px; color: var(--secondary-text-color); }
         .editor { margin-top: 24px; padding: 20px; background: var(--card-background-color); border-radius: 8px; }
         .editor h2 { font-size: 18px; font-weight: 500; margin: 0 0 4px; }
@@ -665,7 +671,7 @@ class CardBenefitPanel extends HTMLElement {
         <div class="status">${escapeHtml(this._status)}</div>
         ${
           this._cards.length
-            ? `<table><thead><tr><th>일시</th><th>가맹점</th><th class="amount">금액</th><th>카테고리</th><th>태그</th></tr></thead>
+            ? `<table><thead><tr><th>일시</th><th>가맹점</th><th class="amount">금액</th><th class="amount">혜택</th><th>카테고리</th><th>태그</th></tr></thead>
                <tbody>${rows}</tbody></table>
                ${rows ? "" : '<div class="empty">저장된 거래가 없습니다. 알림을 받거나 누락 알림을 입력하세요.</div>'}`
             : '<div class="empty">설정된 카드가 없습니다. 통합에서 카드를 먼저 추가하세요.</div>'
@@ -765,7 +771,7 @@ class CardBenefitPanel extends HTMLElement {
         <h2>${escapeHtml(tx.merchant)}</h2>
         <div class="merchant">${escapeHtml(formatTime(tx.occurred_at))} · ${Number(
           tx.amount || 0
-        ).toLocaleString("ko-KR")}원</div>
+        ).toLocaleString("ko-KR")}원 · 혜택 ${this._won(tx.benefit)}</div>
         <div class="field"><span>채널</span><select id="channel">${channelOptions}</select></div>
         <div class="field"><span>태그</span>${flagInputs}</div>
         <div class="field"><span>카테고리</span>${categoryInputs}</div>

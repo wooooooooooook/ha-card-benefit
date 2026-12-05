@@ -422,6 +422,7 @@ async def test_websocket_transaction_edit(hass: HomeAssistant, hass_ws_client):
     assert listing["success"] is True
     transaction = listing["result"]["transactions"][0]
     assert transaction["amount"] == 500_000
+    assert transaction["benefit"] == 0.0
 
     await client.send_json(
         {
@@ -500,6 +501,21 @@ async def test_websocket_overview(hass: HomeAssistant, hass_ws_client):
     assert daily["areas"]["living"]["discount"] == 435
     assert daily["areas"]["living"]["used_spend"] == 8_700
     assert card["last_transaction"]["merchant"] == "서울아동병원"
+    assert card["last_transaction"]["benefit"] == 435
+    assert card["last_transaction"]["benefit_area_name"] == "생활"
+
+    await client.send_json(
+        {
+            "id": 3,
+            "type": "card_benefit/transactions",
+            "card": "shinhan_0330",
+        }
+    )
+    listing = await client.receive_json()
+    transaction = listing["result"]["transactions"][0]
+    assert transaction["amount"] == 8_700
+    assert transaction["benefit"] == 435
+    assert transaction["benefit_area"] == "living"
 
     # A 1,300 won unassigned transaction can fill a 65 won benefit gap.
     await hass.services.async_call(
@@ -525,7 +541,7 @@ async def test_websocket_overview(hass: HomeAssistant, hass_ws_client):
     )
     await hass.async_block_till_done()
 
-    await client.send_json({"id": 2, "type": "card_benefit/overview"})
+    await client.send_json({"id": 4, "type": "card_benefit/overview"})
     response = await client.receive_json()
     card = response["result"]["cards"][0]
     daily = card["services"]["daily_plan"]

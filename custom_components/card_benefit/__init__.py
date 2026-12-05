@@ -919,6 +919,19 @@ async def _ws_overview(
                     if suggestion["suggestions"]
                     else suggestion["difference"]
                 )
+            last = data.get("last_transaction")
+            if last is not None:
+                benefit = next(
+                    (
+                        item
+                        for item in state.discounts
+                        if item["transaction_id"] == last["id"]
+                    ),
+                    None,
+                )
+                if benefit is not None:
+                    last["benefit"] = float(benefit["discount"])
+                    last["benefit_area_name"] = benefit.get("area_name")
             data.update(
                 {
                     "slug": slug,
@@ -957,10 +970,22 @@ async def _ws_transactions(
         key=lambda transaction: transaction.occurred_at,
         reverse=True,
     )
-    connection.send_result(
-        msg["id"],
-        {"transactions": [transaction.to_dict() for transaction in transactions]},
-    )
+    state = runtime.state(msg["card"])
+    benefits = {
+        item["transaction_id"]: item
+        for item in (state.discounts if state is not None else [])
+    }
+    items: list[dict[str, Any]] = []
+    for transaction in transactions:
+        data = transaction.to_dict()
+        benefit = benefits.get(transaction.id)
+        data["benefit"] = float(benefit["discount"]) if benefit else 0.0
+        if benefit:
+            data["benefit_area"] = benefit.get("area")
+            data["benefit_area_name"] = benefit.get("area_name")
+            data["benefit_service"] = benefit.get("service")
+        items.append(data)
+    connection.send_result(msg["id"], {"transactions": items})
 
 
 @websocket_api.websocket_command(
