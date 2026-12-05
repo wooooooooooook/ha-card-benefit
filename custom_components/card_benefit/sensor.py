@@ -477,8 +477,16 @@ async def async_setup_entry(
     """Set up the sensors of every configured card."""
     runtime = entry.runtime_data
 
-    entities: list[SensorEntity] = []
+    # Each card is a config subentry, so its entities and device must be
+    # registered under that subentry. Otherwise the device is attached only to
+    # the hub entry and the card cannot be edited from its subentry.
+    grouped: dict[str, list[SensorEntity]] = {}
     for slug, profile in runtime.profiles.items():
+        subentry_id = runtime.subentry_ids.get(slug)
+        if subentry_id is None:
+            continue
+
+        entities = grouped.setdefault(subentry_id, [])
         entities.extend(
             [
                 MonthBenefitSensor(runtime, entry.entry_id, slug, profile),
@@ -510,4 +518,5 @@ async def async_setup_entry(
                         )
                     )
 
-    async_add_entities(entities)
+    for subentry_id, entities in grouped.items():
+        async_add_entities(entities, config_subentry_id=subentry_id)

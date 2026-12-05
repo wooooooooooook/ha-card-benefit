@@ -72,7 +72,14 @@ async def async_setup_entry(
 ) -> None:
     """Set up the missing-message text of every configured card."""
     runtime = entry.runtime_data
-    async_add_entities(
-        MissingMessageText(runtime, entry.entry_id, slug, profile)
-        for slug, profile in runtime.profiles.items()
-    )
+    grouped: dict[str, list[MissingMessageText]] = {}
+    for slug, profile in runtime.profiles.items():
+        subentry_id = runtime.subentry_ids.get(slug)
+        if subentry_id is None:
+            continue
+        grouped.setdefault(subentry_id, []).append(
+            MissingMessageText(runtime, entry.entry_id, slug, profile)
+        )
+
+    for subentry_id, entities in grouped.items():
+        async_add_entities(entities, config_subentry_id=subentry_id)

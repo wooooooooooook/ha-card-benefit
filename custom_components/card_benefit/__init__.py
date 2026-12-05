@@ -137,6 +137,7 @@ class CardBenefitRuntime:
         self.entry = entry
         self.store = CardBenefitStore(hass, entry.entry_id)
         self.profiles: dict[str, CardProfile] = {}
+        self.subentry_ids: dict[str, str] = {}
         self.states: dict[str, engine.CardState] = {}
         self.unparsed: dict[str, int] = {}
         self.last_errors: dict[str, str] = {}
@@ -147,11 +148,14 @@ class CardBenefitRuntime:
     async def async_setup(self) -> None:
         """Load the ledger and start listening for notifications."""
         await self.store.async_load()
-        self.profiles = {
-            str(subentry.data["slug"]): build_profile(subentry)
-            for subentry in self.entry.subentries.values()
-            if subentry.subentry_type == SUBENTRY_TYPE_CARD
-        }
+        self.profiles = {}
+        self.subentry_ids = {}
+        for subentry in self.entry.subentries.values():
+            if subentry.subentry_type != SUBENTRY_TYPE_CARD:
+                continue
+            slug = str(subentry.data["slug"])
+            self.profiles[slug] = build_profile(subentry)
+            self.subentry_ids[slug] = subentry.subentry_id
 
         self.async_recompute(notify=False)
 

@@ -12,6 +12,7 @@ pytest_plugins = ["pytest_homeassistant_custom_component"]
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from custom_components.card_benefit import presets
@@ -232,10 +233,19 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     benefit = _state(hass, entry, "sensor", "month_benefit")
     assert float(benefit.state) == 870
 
+    # The card device and its entities belong to the card subentry, not only
+    # to the hub entry. This is what links the device to its card.
+    usage = _state(hass, entry, "number", "usage_time_plan")
+    registry_entry = er.async_get(hass).async_get(usage.entity_id)
+    assert registry_entry is not None
+    assert registry_entry.config_subentry_id == card.subentry_id
+    device = dr.async_get(hass).async_get(registry_entry.device_id)
+    assert device is not None
+    assert card.subentry_id in device.config_entries_subentries[entry.entry_id]
+
     # The actual used limit can be entered by hand. The value is the total
     # including detected transactions, so setting it stores the difference as
     # an offset and later transactions keep accumulating.
-    usage = _state(hass, entry, "number", "usage_time_plan")
     assert float(usage.state) == 0
     await hass.services.async_call(
         "number",

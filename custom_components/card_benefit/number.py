@@ -86,12 +86,17 @@ async def async_setup_entry(
     """Set up the usage numbers of every primary card."""
     runtime = entry.runtime_data
 
-    entities: list[NumberEntity] = []
+    grouped: dict[str, list[NumberEntity]] = {}
     for slug, profile in runtime.profiles.items():
         if runtime.primary_slug(slug) != slug:
             # Family cards share the primary card's limits, so one number per
             # group avoids counting the same usage twice.
             continue
+        subentry_id = runtime.subentry_ids.get(slug)
+        if subentry_id is None:
+            continue
+
+        entities = grouped.setdefault(subentry_id, [])
         for service_id in USAGE_SERVICES:
             if profile.service(service_id) is None:
                 continue
@@ -101,4 +106,5 @@ async def async_setup_entry(
                 )
             )
 
-    async_add_entities(entities)
+    for subentry_id, entities in grouped.items():
+        async_add_entities(entities, config_subentry_id=subentry_id)
