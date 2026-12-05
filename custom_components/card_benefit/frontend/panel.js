@@ -444,8 +444,8 @@ class CardBenefitPanel extends HTMLElement {
           }>${escapeHtml(template.name)} (${escapeHtml(template.id)})</option>`
       )
       .join("");
-    const settingsSection = `<details class="section" open>
-      <summary>카드 인식·정규식</summary>
+    const settingsSection = `<details class="section" open id="rule-recognition">
+      <summary><span class="step">1</span>카드 인식·정규식</summary>
       <div class="section-body">
         <div class="grid">
           <label>템플릿<select data-kind="settings" data-field="template_id">${templateSelect}</select></label>
@@ -525,9 +525,11 @@ class CardBenefitPanel extends HTMLElement {
               value === null || value === undefined ? "" : value;
             return `<div class="area">
               <div class="area-head">
+                <span class="level-badge">영역</span>
                 <strong>${escapeHtml(area.name || area.id || "영역")}</strong>
                 <button class="icon" data-action="del-area" data-s="${s}" data-a="${a}" title="영역 삭제">×</button>
               </div>
+              <div class="group-label">한도·할인·시간</div>
               <div class="grid">
                 <label>ID<input type="text" value="${escapeHtml(
                   area.id || ""
@@ -566,6 +568,7 @@ class CardBenefitPanel extends HTMLElement {
               <label class="wide">제외 문구 (쉼표 구분)<input type="text" value="${escapeHtml(
                 (area.exclude_keywords || []).join(", ")
               )}" data-kind="area" data-s="${s}" data-a="${a}" data-field="exclude_keywords"></label>
+              <div class="group-label">적용 조건</div>
               <div class="checks"><span>카테고리</span>${categoryChecks}</div>
               <div class="checks"><span>채널</span>${channelChecks}</div>
               <div class="checks"><span>요일</span>${weekdayChecks}</div>
@@ -575,6 +578,7 @@ class CardBenefitPanel extends HTMLElement {
 
         return `<div class="service">
           <div class="service-head">
+            <span class="level-badge">서비스</span>
             <label>ID<input type="text" value="${escapeHtml(
               service.id || ""
             )}" data-kind="service" data-s="${s}" data-field="id"></label>
@@ -669,32 +673,43 @@ class CardBenefitPanel extends HTMLElement {
       })
       .join("");
 
+    const ruleNav = `<nav class="rule-nav">
+      <div class="nav-title">설정 순서</div>
+      <a href="#rule-recognition" data-rule-section="rule-recognition"><span class="num">1</span><span><b>카드 인식</b><small>문자 → 카드 판별</small></span></a>
+      <a href="#rule-tiers" data-rule-section="rule-tiers"><span class="num">2</span><span><b>전월 실적</b><small>${tiers.length}개 구간 → 한도·월 혜택</small></span></a>
+      <a href="#rule-services" data-rule-section="rule-services"><span class="num">3</span><span><b>서비스와 영역</b><small>${services.length}개 서비스 → 조건</small></span></a>
+      <a href="#rule-exclusions" data-rule-section="rule-exclusions"><span class="num">4</span><span><b>제외 규칙</b><small>${exclusions.length}개 제외</small></span></a>
+      <a href="#rule-overrides" data-rule-section="rule-overrides"><span class="num">5</span><span><b>카테고리 보정</b><small>${Object.keys(overrides).length}개 보정</small></span></a>
+    </nav>`;
+
     const body = rules
       ? `
         ${settingsSection}
-        <details class="section" open>
-          <summary>전월 실적 구간</summary>
+        <details class="section" open id="rule-tiers">
+          <summary><span class="step">2</span>전월 실적과 서비스 한도</summary>
           <div class="section-body">
+            <p class="flow">전월 실적 → 서비스별 월 한도 → 월 최대 혜택/리워드</p>
             <div class="table-wrap"><table class="tiers"><thead><tr><th>최소 실적</th><th>서비스별 월 한도</th><th>월 최대 혜택</th><th>리워드</th><th></th></tr></thead><tbody>${tierRows}</tbody></table></div>
             <button data-action="add-tier">+ 구간 추가</button>
           </div>
         </details>
-        <details class="section" open>
-          <summary>서비스·영역</summary>
+        <details class="section" open id="rule-services">
+          <summary><span class="step">3</span>서비스 · 영역 · 적용 조건</summary>
           <div class="section-body">
+            <p class="flow">서비스 → 영역 → 카테고리·채널·시간·횟수</p>
             ${serviceBlocks || '<div class="empty small">서비스가 없습니다. 아래 버튼으로 추가하세요.</div>'}
             <button data-action="add-service">+ 서비스 추가</button>
           </div>
         </details>
-        <details class="section">
-          <summary>제외 규칙</summary>
+        <details class="section" id="rule-exclusions">
+          <summary><span class="step">4</span>제외 규칙</summary>
           <div class="section-body">
             ${exclusionBlocks || '<div class="empty small">제외 규칙이 없습니다.</div>'}
             <button data-action="add-exclusion">+ 제외 규칙 추가</button>
           </div>
         </details>
-        <details class="section">
-          <summary>카테고리 보정</summary>
+        <details class="section" id="rule-overrides">
+          <summary><span class="step">5</span>카테고리 보정</summary>
           <div class="section-body">
             <p class="hint">가맹점 자동 분류가 어려울 때, 특정 카테고리 가맹점을 다른 카테고리로 취급합니다.</p>
             ${overrideBlocks || '<div class="empty small">카테고리 보정이 없습니다.</div>'}
@@ -740,9 +755,22 @@ class CardBenefitPanel extends HTMLElement {
         .limits { display: flex; flex-wrap: wrap; gap: 6px 12px; }
         .limit { display: inline-flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--secondary-text-color); }
         .limit input { width: 90px; }
+        .rules-layout { display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 24px; align-items: start; }
+        .rule-nav { position: sticky; top: 16px; display: flex; flex-direction: column; gap: 4px; padding: 14px; background: var(--card-background-color); border-radius: 8px; }
+        .nav-title { color: var(--secondary-text-color); font-size: 12px; font-weight: 500; letter-spacing: 0.04em; margin: 0 8px 6px; text-transform: uppercase; }
+        .rule-nav a { display: flex; gap: 10px; align-items: flex-start; padding: 9px 8px; border-radius: 6px; color: var(--primary-text-color); text-decoration: none; }
+        .rule-nav a:hover { background: var(--secondary-background-color); }
+        .rule-nav .num { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; flex: none; border-radius: 50%; background: var(--secondary-background-color); color: var(--secondary-text-color); font-size: 12px; }
+        .rule-nav b { display: block; font-size: 14px; font-weight: 500; }
+        .rule-nav small { display: block; margin-top: 2px; color: var(--secondary-text-color); font-size: 11px; line-height: 1.3; }
+        .rule-main { min-width: 0; }
+        .step { display: inline-flex; align-items: center; justify-content: center; width: 22px; height: 22px; margin-right: 8px; border-radius: 50%; background: var(--secondary-background-color); color: var(--secondary-text-color); font-size: 12px; font-weight: 500; }
+        .flow { color: var(--secondary-text-color); font-size: 12px; margin: 0 0 12px; }
+        .group-label { margin: 14px 0 6px; color: var(--secondary-text-color); font-size: 11px; font-weight: 500; letter-spacing: 0.04em; text-transform: uppercase; }
+        .level-badge { display: inline-block; padding: 2px 7px; border-radius: 999px; background: var(--secondary-background-color); color: var(--secondary-text-color); font-size: 11px; font-weight: 500; }
         .service, .rule-row, .area { border: 1px solid var(--divider-color); border-radius: 8px; padding: 12px; margin: 12px 0; }
-        .service { background: var(--secondary-background-color); }
-        .area { background: var(--card-background-color); }
+        .service { background: var(--secondary-background-color); border-left: 4px solid var(--primary-color); }
+        .area { background: var(--card-background-color); margin-left: 18px; border-left: 3px solid var(--divider-color); }
         .service-head, .area-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin-bottom: 12px; }
         .service-head label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--secondary-text-color); }
         .area-head { justify-content: space-between; align-items: center; }
@@ -758,8 +786,14 @@ class CardBenefitPanel extends HTMLElement {
         .empty { padding: 24px; color: var(--secondary-text-color); }
         .empty.small { padding: 12px 0; }
         .actions { display: flex; gap: 8px; margin-top: 24px; }
+        @media (max-width: 900px) {
+          .rules-layout { grid-template-columns: 1fr; }
+          .rule-nav { position: static; flex-direction: row; flex-wrap: wrap; }
+          .rule-nav a { flex: 1 1 150px; }
+        }
         @media (max-width: 760px) {
           .wrap { padding: 16px 10px 48px; }
+          .area { margin-left: 0; }
         }
       </style>
       <div class="wrap">
@@ -772,7 +806,11 @@ class CardBenefitPanel extends HTMLElement {
         </div>
         <p class="hint">전월 실적 구간, 서비스별 한도, 카테고리·채널·시간·횟수, 제외 규칙과 카테고리 보정을 폼에서 바로 수정합니다. 저장하면 즉시 다시 계산됩니다.</p>
         <div class="status">${escapeHtml(this._rulesStatus)}</div>
-        ${body}
+        ${
+          rules
+            ? `<div class="rules-layout">${ruleNav}<div class="rule-main">${body}</div></div>`
+            : body
+        }
         <div class="actions"><button class="primary" id="save-rules-bottom">규칙 저장</button></div>
       </div>
     `;
@@ -820,6 +858,18 @@ class CardBenefitPanel extends HTMLElement {
     this.shadowRoot.querySelectorAll("button[data-action]").forEach((button) => {
       button.addEventListener("click", () => {
         this._ruleAction(button.dataset.action, button);
+      });
+    });
+
+    this.shadowRoot.querySelectorAll("[data-rule-section]").forEach((link) => {
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        const section = this.shadowRoot.getElementById(
+          link.dataset.ruleSection
+        );
+        if (!section) return;
+        if ("open" in section) section.open = true;
+        section.scrollIntoView({ behavior: "smooth", block: "start" });
       });
     });
   }
