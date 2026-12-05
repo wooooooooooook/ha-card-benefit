@@ -45,6 +45,7 @@ from .const import (
     EVENT_TRANSACTION,
     PLATFORMS,
     SUBENTRY_TYPE_CARD,
+    VERSION,
 )
 from .models import CHANNEL_OFFLINE, CardProfile, Transaction
 from .profile import build_profile, matches_card
@@ -172,7 +173,9 @@ class CardBenefitRuntime:
             if subentry.subentry_type != SUBENTRY_TYPE_CARD:
                 continue
             slug = str(subentry.data["slug"])
-            self.profiles[slug] = build_profile(subentry)
+            profile = build_profile(subentry)
+            self._merge_learned_categories(profile)
+            self.profiles[slug] = profile
             self.subentry_ids[slug] = subentry.subentry_id
 
         self.async_recompute(notify=False)
@@ -371,6 +374,106 @@ class CardBenefitRuntime:
             for service_id, amount in self._service_benefit(member).items():
                 benefit[service_id] = benefit.get(service_id, 0.0) + amount
         return benefit
+
+    def _merge_learned_categories(self, profile: CardProfile) -> None:
+        """Merge the learned merchant mappings into a card profile."""
+        for category, keywords in self.store.category_overrides(
+            profile.slug
+        ).items():
+            merged = list(profile.category_overrides.get(category, []))
+            for keyword in keywords:
+                if keyword not in merged:
+                    merged.append(keyword)
+            profile.category_overrides[category] = merged
+
+    def _learn_categories(
+        self, slug: str, merchant: str, chosen: tuple[str, ...]
+    ) -> None:
+        """Remember a manually chosen category for the merchant."""
+        profile = self.profiles[slug]
+        for category in chosen:
+            self.store.learn_category(slug, category, merchant)
+        for category, keywords in self.store.category_overrides(slug).items():
+            merged = list(profile.category_overrides.get(category, []))
+            for keyword in keywords:
+                if keyword not in merged:
+                    merged.append(keyword)
+            profile.category_overrides[category] = merged
+
+    def benefit_index(self, slug: str) -> dict[str, dict[str, Any]]:
+        """Return the evaluated benefit of every ledger transaction.
+
+        Transactions of earlier benefit periods are evaluated against their
+        own period, so an old transaction still shows the benefit it earned
+        and a manual category change is reflected on the row.
+        """
+        profile = self.profiles[self.primary_slug(slug)]
+        tz = profile.timezone or dt_util.DEFAULT_TIME_ZONE
+        ledger: list[Transaction] = []
+        for member in self.group_members(profile):
+            ledger.extend(self.store.transactions(member))
+
+        by_period: dict[str, tuple[periods.Period, list[Transaction]]] = {}
+        for transaction in ledger:
+            period = periods.current_period(
+                transaction.occurred_at,
+                tz,
+                reset_basis=profile.reset_basis,
+                billing_day=profile.billing_day,
+            )
+            by_period.setdefault(period.key, (period, []))[1].append(
+                transaction
+            )
+
+        current_key = periods.current_period(
+            dt_util.utcnow(),
+            tz,
+            reset_basis=profile.reset_basis,
+            billing_day=profile.billing_day,
+        ).key
+        current = self.states.get(profile.slug)
+
+        index: dict[str, dict[str, Any]] = {}
+        for key, (period, _items) in by_period.items():
+            if key == current_key and current is not None:
+                state = current
+            else:
+                usage, benefit = self._period_offsets(profile, key)
+                try:
+                    state = engine.evaluate(
+                        profile,
+                        ledger,
+                        datetime.combine(period.end, time(12), tzinfo=tz),
+                        manual_usage=usage,
+                        manual_benefit=benefit,
+                    )
+                except Exception:  # noqa: BLE001 - never break the panel
+                    _LOGGER.exception(
+                        "Failed to evaluate benefits of %s for %s",
+                        profile.slug,
+                        key,
+                    )
+                    continue
+            for item in state.discounts:
+                index[str(item.get("transaction_id"))] = item
+        return index
+
+    def _period_offsets(
+        self, profile: CardProfile, period_key: str
+    ) -> tuple[dict[str, float], dict[str, float]]:
+        """Return the combined manual usage and benefit offsets of a period."""
+        usage: dict[str, float] = {}
+        benefit: dict[str, float] = {}
+        for member in self.group_members(profile):
+            for service_id, amount in self.store.usage(
+                member, period_key
+            ).items():
+                usage[service_id] = usage.get(service_id, 0.0) + amount
+            for service_id, amount in self.store.benefit(
+                member, period_key
+            ).items():
+                benefit[service_id] = benefit.get(service_id, 0.0) + amount
+        return usage, benefit
 
     async def async_set_service_benefit(
         self, slug: str, service_id: str, amount: float
@@ -689,9 +792,24 @@ class CardBenefitRuntime:
             transaction.tags = merged
 
             if categories is not None:
-                transaction.categories = tuple(
+                chosen = tuple(
                     dict.fromkeys(str(item) for item in categories)
                 )
+                transaction.categories = chosen
+                if (
+                    transaction.merchant
+                    and "adjustment" not in transaction.tags
+                ):
+                    self._learn_categories(slug, transaction.merchant, chosen)
+                    folded = transaction.merchant.casefold()
+                    for other in transactions:
+                        if other.id == transaction.id:
+                            continue
+                        if other.merchant.casefold() != folded:
+                            continue
+                        if "adjustment" in other.tags:
+                            continue
+                        other.categories = chosen
 
             self.store.set_transactions(slug, transactions)
             self.async_recompute()
@@ -815,7 +933,7 @@ async def _async_setup_panel(hass: HomeAssistant) -> None:
         config={
             "_panel_custom": {
                 "name": "card-benefit-panel",
-                "module_url": "/card_benefit/panel.js",
+                "module_url": f"/card_benefit/panel.js?v={VERSION}",
                 "embed_iframe": False,
                 "trust_external": False,
             }
@@ -970,16 +1088,21 @@ async def _ws_transactions(
         key=lambda transaction: transaction.occurred_at,
         reverse=True,
     )
-    state = runtime.state(msg["card"])
-    benefits = {
-        item["transaction_id"]: item
-        for item in (state.discounts if state is not None else [])
-    }
+    try:
+        benefits = runtime.benefit_index(msg["card"])
+    except Exception:  # noqa: BLE001 - never break the panel
+        _LOGGER.exception(
+            "Failed to evaluate the transactions of %s", msg["card"]
+        )
+        benefits = {}
     items: list[dict[str, Any]] = []
     for transaction in transactions:
         data = transaction.to_dict()
         benefit = benefits.get(transaction.id)
         data["benefit"] = float(benefit["discount"]) if benefit else 0.0
+        data["benefit_base"] = (
+            float(benefit.get("eligible", 0.0)) if benefit else 0.0
+        )
         if benefit:
             data["benefit_area"] = benefit.get("area")
             data["benefit_area_name"] = benefit.get("area_name")
@@ -1007,12 +1130,23 @@ async def _ws_rules(hass: HomeAssistant, connection, msg: dict[str, Any]) -> Non
     if subentry is None:
         connection.send_error(msg["id"], "not_found", "Card not found")
         return
+    advanced = presets.advanced_from_data(dict(subentry.data))
+    learned = runtime.store.category_overrides(msg["card"])
+    if learned:
+        overrides = dict(advanced.get("category_overrides") or {})
+        for category, keywords in learned.items():
+            merged = list(overrides.get(category, []))
+            for keyword in keywords:
+                if keyword not in merged:
+                    merged.append(keyword)
+            overrides[category] = merged
+        advanced["category_overrides"] = overrides
     profile = runtime.profiles[msg["card"]]
 
     connection.send_result(
         msg["id"],
         {
-            "rules": presets.advanced_from_data(dict(subentry.data)),
+            "rules": advanced,
             "card": {
                 "template_id": subentry.data.get(
                     CONF_TEMPLATE_ID, presets.TEMPLATE_SHINHAN

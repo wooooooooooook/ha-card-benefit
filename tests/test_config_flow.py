@@ -665,6 +665,131 @@ async def test_invalid_json_and_template_sample(hass: HomeAssistant):
     assert result["type"] == "create_entry"
 
 
+async def test_websocket_transactions_benefit_per_period(
+    hass: HomeAssistant, hass_ws_client
+):
+    """A transaction of an earlier period shows that period's benefit."""
+    entry = await _create_entry(hass)
+    await _add_card(hass, entry, slug="shinhan_0330")
+    await hass.services.async_call(
+        DOMAIN,
+        "adjust_spend",
+        {"card": "shinhan_0330", "amount": 900_000, "month": "2026-10"},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        DOMAIN,
+        "parse_message",
+        {
+            "card": "shinhan_0330",
+            "message": (
+                "신한카드(0330)승인 김*욱 8,700원(일시불) "
+                "11/15 09:00 서울아동병원 누적593,854원"
+            ),
+            "posted_at": "2026-12-05T09:00:00+09:00",
+        },
+        blocking=True,
+        return_response=True,
+    )
+    await hass.async_block_till_done()
+
+    client = await hass_ws_client(hass)
+    await client.send_json(
+        {"id": 1, "type": "card_benefit/transactions", "card": "shinhan_0330"}
+    )
+    listing = await client.receive_json()
+    assert listing["success"] is True
+    transaction = listing["result"]["transactions"][0]
+    assert transaction["amount"] == 8_700
+    assert transaction["benefit"] == 435
+    assert transaction["benefit_base"] == 8_700
+
+
+async def test_websocket_category_mapping_is_learned(
+    hass: HomeAssistant, hass_ws_client
+):
+    """Editing a transaction updates the merchant category mapping."""
+    entry = await _create_entry(hass)
+    await _add_card(hass, entry, slug="shinhan_0330")
+    await hass.services.async_call(
+        DOMAIN,
+        "adjust_spend",
+        {"card": "shinhan_0330", "amount": 900_000, "month": "2026-11"},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        DOMAIN,
+        "parse_message",
+        {
+            "card": "shinhan_0330",
+            "message": SAMPLE_SHINHAN,
+            "posted_at": "2026-12-05T09:00:00+09:00",
+        },
+        blocking=True,
+        return_response=True,
+    )
+    await hass.async_block_till_done()
+
+    client = await hass_ws_client(hass)
+    await client.send_json(
+        {"id": 1, "type": "card_benefit/transactions", "card": "shinhan_0330"}
+    )
+    listing = await client.receive_json()
+    transaction = next(
+        item
+        for item in listing["result"]["transactions"]
+        if item["amount"] == 8_700
+    )
+    assert transaction["merchant"] == "서울아동병원"
+
+    await client.send_json(
+        {
+            "id": 2,
+            "type": "card_benefit/update_transaction",
+            "card": "shinhan_0330",
+            "transaction_id": transaction["id"],
+            "categories": ["restaurant"],
+        }
+    )
+    updated = await client.receive_json()
+    assert updated["success"] is True
+
+    await client.send_json(
+        {"id": 3, "type": "card_benefit/rules", "card": "shinhan_0330"}
+    )
+    rules = await client.receive_json()
+    overrides = rules["result"]["rules"]["category_overrides"]
+    assert "서울아동병원" in overrides["restaurant"]
+
+    await client.send_json(
+        {"id": 4, "type": "card_benefit/transactions", "card": "shinhan_0330"}
+    )
+    listing = await client.receive_json()
+    transaction = next(
+        item
+        for item in listing["result"]["transactions"]
+        if item["amount"] == 8_700
+    )
+    assert transaction["categories"] == ["restaurant"]
+
+    response = await hass.services.async_call(
+        DOMAIN,
+        "parse_message",
+        {
+            "card": "shinhan_0330",
+            "message": (
+                "신한카드(0330)승인 김*욱 5,000원(일시불) "
+                "12/06 10:00 서울아동병원 누적598,854원"
+            ),
+            "posted_at": "2026-12-06T09:00:00+09:00",
+            "save": False,
+        },
+        blocking=True,
+        return_response=True,
+    )
+    assert "restaurant" in response["categories"]
+
+
 async def test_options_flow(hass: HomeAssistant):
     """Options change retention and sensor detail."""
     entry = await _create_entry(hass)

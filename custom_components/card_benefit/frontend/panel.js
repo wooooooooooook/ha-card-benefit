@@ -606,6 +606,7 @@ class CardBenefitPanel extends HTMLElement {
           <td>${escapeHtml(formatTime(tx.occurred_at))}</td>
           <td>${escapeHtml(tx.merchant)}</td>
           <td class="amount">${Number(tx.amount || 0).toLocaleString("ko-KR")}원</td>
+          <td class="amount">${this._won(tx.benefit_base)}</td>
           <td class="amount benefit">${this._won(tx.benefit)}</td>
           <td>${escapeHtml(categories) || "-"}</td>
           <td>${escapeHtml(this._summary(tx))}</td>
@@ -640,9 +641,9 @@ class CardBenefitPanel extends HTMLElement {
         .tabs button.active { background: var(--card-background-color); color: var(--primary-text-color); box-shadow: 0 1px 2px rgb(0 0 0 / 12%); font-weight: 500; }
         .hint { color: var(--secondary-text-color); font-size: 13px; margin: 8px 0 20px; }
         .status { min-height: 20px; color: var(--secondary-text-color); font-size: 13px; margin: 8px 0; }
-        .table-wrap { overflow-x: auto; margin-bottom: 4px; }
-        table { width: 100%; min-width: 680px; border-collapse: collapse; background: var(--card-background-color); border-radius: 8px; overflow: hidden; }
-        th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--divider-color); font-size: 14px; }
+        .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; margin-bottom: 4px; }
+        table { width: 100%; min-width: 780px; border-collapse: collapse; background: var(--card-background-color); border-radius: 8px; }
+        th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--divider-color); font-size: 14px; white-space: nowrap; }
         th { color: var(--secondary-text-color); font-weight: 500; background: var(--secondary-background-color); }
         tbody tr { cursor: pointer; }
         tbody tr:hover { background: var(--secondary-background-color); }
@@ -672,7 +673,7 @@ class CardBenefitPanel extends HTMLElement {
         <div class="status">${escapeHtml(this._status)}</div>
         ${
           this._cards.length
-            ? `<div class="table-wrap"><table><thead><tr><th>일시</th><th>가맹점</th><th class="amount">금액</th><th class="amount">혜택</th><th>카테고리</th><th>태그</th></tr></thead>
+            ? `<div class="table-wrap"><table><thead><tr><th>일시</th><th>가맹점</th><th class="amount">금액</th><th class="amount">혜택적용금액</th><th class="amount">혜택</th><th>카테고리</th><th>태그</th></tr></thead>
                <tbody>${rows}</tbody></table></div>
                ${rows ? "" : '<div class="empty">저장된 거래가 없습니다. 알림을 받거나 누락 알림을 입력하세요.</div>'}`
             : '<div class="empty">설정된 카드가 없습니다. 통합에서 카드를 먼저 추가하세요.</div>'
