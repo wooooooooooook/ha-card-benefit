@@ -42,6 +42,10 @@
     "card": {
       "title": "카드",
       "entry_type": "카드",
+      "initiate_flow": {
+        "user": "카드 추가",
+        "reconfigure": "카드 설정 변경"
+      },
       "step": {
         "user": {
           "title": "카드 추가",

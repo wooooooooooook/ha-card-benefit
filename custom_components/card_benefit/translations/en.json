@@ -42,6 +42,10 @@
     "card": {
       "title": "Card",
       "entry_type": "Card",
+      "initiate_flow": {
+        "user": "Add a card",
+        "reconfigure": "Edit the card"
+      },
       "step": {
         "user": {
           "title": "Add a card",
