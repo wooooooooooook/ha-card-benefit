@@ -15,10 +15,15 @@ from pathlib import Path
 from typing import Any
 
 import voluptuous as vol
-
 from homeassistant.components import websocket_api
 from homeassistant.config_entries import ConfigEntry, ConfigSubentry
-from homeassistant.core import Event, HomeAssistant, ServiceCall, SupportsResponse, callback
+from homeassistant.core import (
+    Event,
+    HomeAssistant,
+    ServiceCall,
+    SupportsResponse,
+    callback,
+)
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.event import (
@@ -29,8 +34,8 @@ from homeassistant.util import dt as dt_util
 
 from . import builder, categories, engine, parser, periods, presets, ui_data
 from .const import (
-    CONF_DETECT_KEYWORDS,
     CONF_DETAILED_SENSORS,
+    CONF_DETECT_KEYWORDS,
     CONF_EXCLUDE_KEYWORDS,
     CONF_KEEP_DAYS,
     CONF_MAX_TRANSACTIONS,
@@ -47,6 +52,7 @@ from .const import (
     SUBENTRY_TYPE_CARD,
     VERSION,
 )
+from .group import CardBenefitRegistry, CardLookup
 from .models import CHANNEL_OFFLINE, CardProfile, Transaction
 from .profile import build_profile, matches_card
 from .storage import CardBenefitStore, fingerprint
@@ -148,12 +154,23 @@ def _keywords(value: Any) -> list[str]:
     return [str(item).strip() for item in items if str(item).strip()]
 
 
-class CardBenefitRuntime:
-    """Runtime state shared by the entities and the services."""
+class CardBenefitRuntime(CardLookup):
+    """Runtime state shared by the entities and the services.
 
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+    A runtime belongs to one config entry (one notification hub), but a limit
+    group can span hubs.  When the entry is set up it joins the registry, and
+    the group lookups below read the other hubs' cards through it.
+    """
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        registry: CardBenefitRegistry | None = None,
+    ) -> None:
         self.hass = hass
         self.entry = entry
+        self._registry = registry
         self.store = CardBenefitStore(hass, entry.entry_id)
         self.profiles: dict[str, CardProfile] = {}
         self.subentry_ids: dict[str, str] = {}
@@ -186,9 +203,13 @@ class CardBenefitRuntime:
             self.subentry_ids[slug] = subentry.subentry_id
 
         # Learned mappings are merged after every profile exists, so a card
-        # group shares what any of its cards learned.
-        for profile in self.profiles.values():
-            self._merge_learned_categories(profile)
+        # group shares what any of its cards learned, including the cards of
+        # the other hubs that already joined the registry.
+        if self._registry is not None:
+            self._registry.async_refresh_categories()
+        else:
+            for profile in self.profiles.values():
+                self.merge_learned_categories(profile)
 
         self.async_recompute(notify=False)
 
@@ -256,25 +277,50 @@ class CardBenefitRuntime:
         return bool(self._option(CONF_DETAILED_SENSORS))
 
     def group_members(self, profile: CardProfile) -> list[str]:
-        """Return the cards sharing limits with the given card."""
+        """Return the cards sharing limits with the given card.
+
+        Cards of another hub that were configured with the same group belong
+        to the group too, so the registry answers when this entry joined it.
+        """
+        if self._registry is not None:
+            return self._registry.group_members(profile.slug)
         return ui_data.group_members(self.profiles, profile.slug)
 
     def primary_slug(self, slug: str) -> str:
         """Return the card whose rules are used for a shared limit group."""
+        if self._registry is not None:
+            return self._registry.primary_slug(slug)
         return ui_data.primary_slug(self.profiles, slug)
+
+    def is_primary(self, slug: str) -> bool:
+        """Return True when the card stands for its group, across hubs."""
+        if self._registry is not None:
+            return self._registry.is_primary(slug)
+        return self.primary_slug(slug) == slug
+
+    def learned_category_overrides(self, slug: str) -> dict[str, list[str]]:
+        """Return the merchant mappings learned by the card's whole group."""
+        if self._registry is not None:
+            return self._registry.category_overrides(slug)
+        return self.store.category_overrides(slug)
 
     def state(self, slug: str) -> engine.CardState | None:
         """Return the evaluated state of a card."""
+        if self._registry is not None:
+            return self._registry.state(slug)
         return self.states.get(self.primary_slug(slug))
 
     def ledger(self, slug: str) -> list[Transaction]:
-        """Return the transactions of a card."""
-        return self.store.transactions(slug)
+        """Return the transactions of a card, wherever its hub is."""
+        return self.store_for(slug).transactions(slug)
 
     def subentry(self, slug: str) -> ConfigSubentry | None:
         """Return the config subentry that owns a card."""
         subentry_id = self.subentry_ids.get(slug)
         if subentry_id is None:
+            runtime = self.runtime_for(slug)
+            if runtime is not self:
+                return runtime.subentry(slug)
             return None
         return self.entry.subentries.get(subentry_id)
 
@@ -285,6 +331,10 @@ class CardBenefitRuntime:
         settings: dict[str, Any] | None = None,
     ) -> bool:
         """Replace the advanced rules of a card and reload the entry."""
+        runtime = self.runtime_for(slug)
+        if runtime is not self:
+            return await runtime.async_set_rules(slug, rules, settings)
+
         subentry = self.subentry(slug)
         if subentry is None:
             return False
@@ -353,8 +403,10 @@ class CardBenefitRuntime:
 
     def _service_usage(self, slug: str) -> dict[str, float]:
         """Return the manual usage offsets of a card's current period."""
-        profile = self.profiles[slug]
-        return self.store.usage(slug, self._period(profile).key)
+        profile = self.profile_for(slug)
+        if profile is None:
+            return {}
+        return self.store_for(slug).usage(slug, self._period(profile).key)
 
     def _group_usage(self, profile: CardProfile) -> dict[str, float]:
         """Return the combined manual usage offsets of a card group."""
@@ -366,8 +418,10 @@ class CardBenefitRuntime:
 
     def _service_benefit(self, slug: str) -> dict[str, float]:
         """Return the manual benefit offsets of a card's current period."""
-        profile = self.profiles[slug]
-        return self.store.benefit(slug, self._period(profile).key)
+        profile = self.profile_for(slug)
+        if profile is None:
+            return {}
+        return self.store_for(slug).benefit(slug, self._period(profile).key)
 
     def _group_benefit(self, profile: CardProfile) -> dict[str, float]:
         """Return the combined manual benefit offsets of a card group."""
@@ -377,12 +431,13 @@ class CardBenefitRuntime:
                 benefit[service_id] = benefit.get(service_id, 0.0) + amount
         return benefit
 
-    def _merge_learned_categories(self, profile: CardProfile) -> None:
+    def merge_learned_categories(self, profile: CardProfile) -> None:
         """Rebuild a card profile's categories from its rules and the store.
 
         The configured rules are the base, so a merchant moved to another
         category in the panel does not stay mapped to the old one. Mappings
-        learned by any card of the same group apply to all of them.
+        learned by any card of the same group apply to all that group's cards,
+        across hubs too.
         """
         base = self._base_category_overrides.get(
             profile.slug, profile.category_overrides
@@ -391,7 +446,8 @@ class CardBenefitRuntime:
             category: list(keywords) for category, keywords in base.items()
         }
         for member in self.group_members(profile):
-            for category, keywords in self.store.category_overrides(member).items():
+            store = self.store_for(member)
+            for category, keywords in store.category_overrides(member).items():
                 values = merged.setdefault(category, [])
                 folded = {item.casefold() for item in values}
                 for keyword in keywords:
@@ -406,17 +462,24 @@ class CardBenefitRuntime:
         """Remember a manually chosen category for the merchant.
 
         An empty choice forgets the merchant, so clearing every category also
-        removes the mapping that was learned for it before.
+        removes the mapping that was learned for it before.  The mapping is
+        kept with the card that paid, and merged into every card of its group.
         """
-        profile = self.profiles[slug]
+        store = self.store_for(slug)
         if chosen:
             for category in chosen:
-                self.store.learn_category(slug, category, merchant)
+                store.learn_category(slug, category, merchant)
         else:
-            self.store.forget_category(slug, merchant)
+            store.forget_category(slug, merchant)
 
+        if self._registry is not None:
+            self._registry.async_refresh_categories(slug)
+            return
+        profile = self.profiles.get(slug)
+        if profile is None:
+            return
         for member in self.group_members(profile):
-            self._merge_learned_categories(self.profiles[member])
+            self.merge_learned_categories(self.profiles[member])
 
     def benefit_index(self, slug: str) -> dict[str, dict[str, Any]]:
         """Return the evaluated benefit of every ledger transaction.
@@ -425,11 +488,13 @@ class CardBenefitRuntime:
         own period, so an old transaction still shows the benefit it earned
         and a manual category change is reflected on the row.
         """
-        profile = self.profiles[self.primary_slug(slug)]
+        profile = self.profile_for(self.primary_slug(slug))
+        if profile is None:
+            return {}
         tz = profile.timezone or dt_util.DEFAULT_TIME_ZONE
         ledger: list[Transaction] = []
         for member in self.group_members(profile):
-            ledger.extend(self.store.transactions(member))
+            ledger.extend(self.ledger(member))
 
         by_period: dict[str, tuple[periods.Period, list[Transaction]]] = {}
         for transaction in ledger:
@@ -449,7 +514,7 @@ class CardBenefitRuntime:
             reset_basis=profile.reset_basis,
             billing_day=profile.billing_day,
         ).key
-        current = self.states.get(profile.slug)
+        current = self.state(profile.slug)
 
         index: dict[str, dict[str, Any]] = {}
         for key, (period, _items) in by_period.items():
@@ -483,13 +548,10 @@ class CardBenefitRuntime:
         usage: dict[str, float] = {}
         benefit: dict[str, float] = {}
         for member in self.group_members(profile):
-            for service_id, amount in self.store.usage(
-                member, period_key
-            ).items():
+            store = self.store_for(member)
+            for service_id, amount in store.usage(member, period_key).items():
                 usage[service_id] = usage.get(service_id, 0.0) + amount
-            for service_id, amount in self.store.benefit(
-                member, period_key
-            ).items():
+            for service_id, amount in store.benefit(member, period_key).items():
                 benefit[service_id] = benefit.get(service_id, 0.0) + amount
         return usage, benefit
 
@@ -502,7 +564,10 @@ class CardBenefitRuntime:
         detected discount. The difference is stored as a signed offset so
         entering the detected amount again does not count it twice.
         """
-        profile = self.profiles[slug]
+        profile = self.profile_for(slug)
+        if profile is None:
+            raise HomeAssistantError(f"Unknown card: {slug}")
+        store = self.store_for(slug)
         period = self._period(profile)
         state = self.state(slug)
         detected = 0.0
@@ -511,13 +576,18 @@ class CardBenefitRuntime:
             if service is not None:
                 detected = service.detected_discount
         offset = float(amount) - detected
-        self.store.set_benefit(slug, period.key, service_id, offset)
+        store.set_benefit(slug, period.key, service_id, offset)
+        touched = {store}
         if len(self.group_members(profile)) > 1:
             for member in self.group_members(profile):
-                if member != slug:
-                    self.store.set_benefit(member, period.key, service_id, 0)
+                if member == slug:
+                    continue
+                other = self.store_for(member)
+                other.set_benefit(member, period.key, service_id, 0)
+                touched.add(other)
         self.async_recompute()
-        self.store.async_save()
+        for item in touched:
+            item.async_save()
 
     async def async_set_service_usage(
         self, slug: str, service_id: str, amount: float
@@ -528,7 +598,10 @@ class CardBenefitRuntime:
         from the detected usage is stored as an offset, so entering the
         detected total again does not count it twice.
         """
-        profile = self.profiles[slug]
+        profile = self.profile_for(slug)
+        if profile is None:
+            raise HomeAssistantError(f"Unknown card: {slug}")
+        store = self.store_for(slug)
         period = self._period(profile)
         state = self.state(slug)
         detected = 0.0
@@ -537,16 +610,21 @@ class CardBenefitRuntime:
             if service is not None:
                 detected = max(0.0, service.used - service.manual_used)
         offset = max(0.0, float(amount) - detected)
-        self.store.set_usage(slug, period.key, service_id, offset)
+        store.set_usage(slug, period.key, service_id, offset)
+        touched = {store}
         if len(self.group_members(profile)) > 1:
             # A number is only created for the group's primary card, so its
             # value is the whole group's actual total. Clear the other
             # members' offsets to avoid counting their usage twice.
             for member in self.group_members(profile):
-                if member != slug:
-                    self.store.set_usage(member, period.key, service_id, 0)
+                if member == slug:
+                    continue
+                other = self.store_for(member)
+                other.set_usage(member, period.key, service_id, 0)
+                touched.add(other)
         self.async_recompute()
-        self.store.async_save()
+        for item in touched:
+            item.async_save()
 
     def _write_ledger(self, slug: str, transactions: list[Transaction]) -> None:
         """Trim and store the transactions of a card."""
@@ -558,7 +636,7 @@ class CardBenefitRuntime:
             # keep window; it is small and must not vanish with the trimming.
             if transaction.manual or transaction.occurred_at >= cutoff
         ]
-        self.store.set_transactions(slug, kept[-self.max_transactions :])
+        self.store_for(slug).set_transactions(slug, kept[-self.max_transactions :])
 
     @callback
     def async_add_listener(self, update_callback: Callable[[], None]) -> Callable[[], None]:
@@ -574,7 +652,26 @@ class CardBenefitRuntime:
 
     @callback
     def async_recompute(self, *, notify: bool = True) -> None:
-        """Recompute every benefit rule from the stored ledger."""
+        """Recompute every benefit rule from the stored ledger.
+
+        A shared limit group can span hubs, so once this entry joined the
+        registry the recompute runs once for every hub: a transaction of one
+        hub then updates the sensors of the hub whose card shares its group.
+        """
+        if self._registry is not None:
+            self._registry.async_recompute(notify=notify)
+            return
+        self._async_recompute_local(notify=notify)
+
+    @callback
+    def async_notify_listeners(self) -> None:
+        """Write the recomputed state to every entity of this hub."""
+        for listener in list(self._listeners):
+            listener()
+
+    @callback
+    def _async_recompute_local(self, *, notify: bool = True) -> None:
+        """Recompute the benefit rules of this hub's own card groups."""
         now = dt_util.utcnow()
         reached: list[dict[str, Any]] = []
 
@@ -609,8 +706,7 @@ class CardBenefitRuntime:
             reached.extend(self._limit_events(slug, state))
 
         if notify:
-            for listener in list(self._listeners):
-                listener()
+            self.async_notify_listeners()
 
         for payload in reached:
             self.hass.bus.async_fire(EVENT_LIMIT_REACHED, payload)
@@ -707,7 +803,9 @@ class CardBenefitRuntime:
         save: bool = True,
     ) -> parser.ParsedMessage:
         """Parse a message for one card and append the transaction."""
-        profile = self.profiles[slug]
+        profile = self.profile_for(slug)
+        if profile is None:
+            return parser.ParsedMessage(raw=message, matched=False)
         parsed = parser.parse_message(
             message,
             template_id=profile.template_id,
@@ -747,12 +845,13 @@ class CardBenefitRuntime:
         )
 
         if save:
-            transactions = self.store.transactions(slug)
+            store = self.store_for(slug)
+            transactions = store.transactions(slug)
             if all(item.id != transaction.id for item in transactions):
                 transactions.append(transaction)
                 self._write_ledger(slug, transactions)
                 self.async_recompute()
-                self.store.async_save()
+                store.async_save()
                 self.hass.bus.async_fire(
                     EVENT_TRANSACTION,
                     {"card": slug, "transaction": transaction.to_dict()},
@@ -773,15 +872,32 @@ class CardBenefitRuntime:
             slug, message, posted_at or dt_util.utcnow(), save=save
         )
 
+    def _locate_transaction(
+        self, slug: str, transaction_id: str
+    ) -> tuple[CardBenefitRuntime, str] | None:
+        """Return the hub and card that hold a transaction of the group."""
+        profile = self.profile_for(slug)
+        if profile is None:
+            return None
+        for member in self.group_members(profile):
+            for transaction in self.ledger(member):
+                if transaction.id == transaction_id:
+                    return self.runtime_for(member), member
+        return None
+
     async def async_remove_transaction(self, slug: str, transaction_id: str) -> bool:
-        """Remove a transaction from the ledger."""
-        transactions = self.store.transactions(slug)
-        remaining = [item for item in transactions if item.id != transaction_id]
-        if len(remaining) == len(transactions):
+        """Remove a transaction from the ledger of the card that paid."""
+        located = self._locate_transaction(slug, transaction_id)
+        if located is None:
             return False
-        self.store.set_transactions(slug, remaining)
+        owner, owner_slug = located
+        transactions = owner.store.transactions(owner_slug)
+        owner.store.set_transactions(
+            owner_slug,
+            [item for item in transactions if item.id != transaction_id],
+        )
         self.async_recompute()
-        self.store.async_save()
+        owner.store.async_save()
         return True
 
     async def async_update_transaction(
@@ -793,8 +909,17 @@ class CardBenefitRuntime:
         tags: Iterable[str] | None = None,
         categories: Iterable[str] | None = None,
     ) -> bool:
-        """Replace the editable tags and categories of a transaction."""
-        transactions = self.store.transactions(slug)
+        """Replace the editable tags and categories of a transaction.
+
+        The panel edits a group screen, so the transaction can belong to a
+        card of the other hub; the edit is stored with the card that paid and
+        the whole group is recomputed afterwards.
+        """
+        located = self._locate_transaction(slug, transaction_id)
+        if located is None:
+            return False
+        owner, owner_slug = located
+        transactions = owner.store.transactions(owner_slug)
         target = next(
             (
                 transaction
@@ -831,31 +956,37 @@ class CardBenefitRuntime:
                     continue
                 other.categories = chosen
 
-        self.store.set_transactions(slug, transactions)
+        owner.store.set_transactions(owner_slug, transactions)
 
+        touched = {owner.store}
         if chosen is not None and target.merchant and "adjustment" not in target.tags:
-            self._learn_categories(slug, target.merchant, chosen)
-            self._apply_category_to_group(slug, target.merchant, chosen)
+            self._learn_categories(owner_slug, target.merchant, chosen)
+            touched |= self._apply_category_to_group(
+                owner_slug, target.merchant, chosen
+            )
 
         self.async_recompute()
-        self.store.async_save()
+        for store in touched:
+            store.async_save()
         return True
 
     def _apply_category_to_group(
         self, slug: str, merchant: str, chosen: tuple[str, ...]
-    ) -> None:
+    ) -> set[CardBenefitStore]:
         """Apply a chosen category to the same merchant in the card group."""
-        profile = self.profiles.get(slug)
+        touched: set[CardBenefitStore] = set()
+        profile = self.profile_for(slug)
         if profile is None or not profile.group:
-            return
+            return touched
 
         folded = merchant.casefold().strip()
         if not folded:
-            return
+            return touched
         for member in self.group_members(profile):
             if member == slug:
                 continue
-            items = self.store.transactions(member)
+            store = self.store_for(member)
+            items = store.transactions(member)
             changed = False
             for other in items:
                 if other.merchant.casefold().strip() != folded:
@@ -867,19 +998,25 @@ class CardBenefitRuntime:
                 other.categories = chosen
                 changed = True
             if changed:
-                self.store.set_transactions(member, items)
+                store.set_transactions(member, items)
+                touched.add(store)
+        return touched
 
     async def async_tag_transaction(
         self, slug: str, transaction_id: str, tags: Iterable[str]
     ) -> bool:
         """Tag a transaction (channel, interest-free, promotion, ...)."""
-        transactions = self.store.transactions(slug)
+        located = self._locate_transaction(slug, transaction_id)
+        if located is None:
+            return False
+        owner, owner_slug = located
+        transactions = owner.store.transactions(owner_slug)
         for transaction in transactions:
             if transaction.id == transaction_id:
                 transaction.tags.update(str(tag) for tag in tags)
-                self.store.set_transactions(slug, transactions)
+                owner.store.set_transactions(owner_slug, transactions)
                 self.async_recompute()
-                self.store.async_save()
+                owner.store.async_save()
                 return True
         return False
 
@@ -911,20 +1048,23 @@ class CardBenefitRuntime:
             manual=True,
         )
 
+        store = self.store_for(slug)
         transactions = [
             item
-            for item in self.store.transactions(slug)
+            for item in store.transactions(slug)
             if item.id != transaction.id
         ]
         transactions.append(transaction)
         self._write_ledger(slug, transactions)
         self.async_recompute()
-        self.store.async_save()
+        store.async_save()
         return transaction
 
     def async_quote(self, slug: str, amount: float, merchant: str, **kwargs: Any) -> dict[str, Any]:
         """Quote a hypothetical purchase against the current limits."""
-        profile = self.profiles[slug]
+        profile = self.profile_for(slug)
+        if profile is None:
+            raise HomeAssistantError(f"Unknown card: {slug}")
         channel = kwargs.get("channel") or "offline"
         at = kwargs.get("at") or dt_util.utcnow()
         if at.tzinfo is None:
@@ -933,7 +1073,7 @@ class CardBenefitRuntime:
         member_slugs = self.group_members(profile)
         ledger: list[Transaction] = []
         for member in member_slugs:
-            ledger.extend(self.store.transactions(member))
+            ledger.extend(self.ledger(member))
 
         tags = set() if channel == CHANNEL_OFFLINE else {channel}
         candidate = Transaction(
@@ -949,7 +1089,7 @@ class CardBenefitRuntime:
 
         return engine.quote(
             profile,
-            ledger if len(member_slugs) > 1 else self.store.transactions(slug),
+            ledger if len(member_slugs) > 1 else self.ledger(slug),
             candidate,
             dt_util.utcnow(),
             group_transactions=ledger if len(member_slugs) > 1 else None,
@@ -1012,6 +1152,37 @@ def _async_setup_websocket(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, _ws_update_rules)
 
 
+def _runtimes(hass: HomeAssistant) -> list[CardBenefitRuntime]:
+    """Return the runtime of every set-up hub."""
+    runtimes: list[CardBenefitRuntime] = []
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        runtime = getattr(entry, "runtime_data", None)
+        if runtime is not None:
+            runtimes.append(runtime)
+    return runtimes
+
+
+def _merged_profiles(
+    runtimes: Iterable[CardBenefitRuntime],
+) -> dict[str, CardProfile]:
+    """Return the cards of every hub as one collection."""
+    profiles: dict[str, CardProfile] = {}
+    for runtime in runtimes:
+        for slug, profile in runtime.profiles.items():
+            profiles.setdefault(slug, profile)
+    return profiles
+
+
+def _owner(
+    runtimes: Iterable[CardBenefitRuntime], slug: str
+) -> CardBenefitRuntime | None:
+    """Return the hub that owns a card."""
+    for runtime in runtimes:
+        if slug in runtime.profiles:
+            return runtime
+    return None
+
+
 @websocket_api.websocket_command({vol.Required("type"): "card_benefit/cards"})
 @websocket_api.async_response
 async def _ws_cards(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
@@ -1023,31 +1194,30 @@ async def _ws_cards(hass: HomeAssistant, connection, msg: dict[str, Any]) -> Non
         for category in categories.CATEGORY_NAMES
     }
 
-    for entry in hass.config_entries.async_entries(DOMAIN):
-        runtime = getattr(entry, "runtime_data", None)
-        if runtime is None:
-            continue
-        # One entry per panel screen: a single card or a shared limit group.
-        for screen in ui_data.screen_entries(runtime.profiles):
-            groups.append({**screen, "entry": entry.entry_id})
-        for slug, profile in runtime.profiles.items():
-            cards.append(
-                {
-                    "slug": slug,
-                    "name": profile.name,
-                    "brand": profile.brand,
-                    "group": (profile.group or "").strip(),
-                    "primary": runtime.primary_slug(slug) == slug,
-                }
-            )
-            for service in profile.services:
-                for area in service.areas:
-                    for category in area.categories:
-                        labels.setdefault(
-                            category, categories.display_name(category)
-                        )
-            for category in profile.category_overrides:
-                labels.setdefault(category, categories.display_name(category))
+    runtimes = _runtimes(hass)
+    profiles = _merged_profiles(runtimes)
+    order = [slug for runtime in runtimes for slug in runtime.profiles]
+
+    for screen in ui_data.screen_entries(profiles, order=order):
+        owner = _owner(runtimes, screen["slug"])
+        entry_id = None if owner is None else owner.entry.entry_id
+        groups.append({**screen, "entry": entry_id})
+    for slug, profile in profiles.items():
+        cards.append(
+            {
+                "slug": slug,
+                "name": profile.name,
+                "brand": profile.brand,
+                "group": (profile.group or "").strip(),
+                "primary": ui_data.is_primary(profiles, slug),
+            }
+        )
+        for service in profile.services:
+            for area in service.areas:
+                for category in area.categories:
+                    labels.setdefault(category, categories.display_name(category))
+        for category in profile.category_overrides:
+            labels.setdefault(category, categories.display_name(category))
 
     connection.send_result(
         msg["id"],
@@ -1071,85 +1241,97 @@ async def _ws_overview(
 ) -> None:
     """Return the evaluated status of one screen per card or shared group."""
     cards: list[dict[str, Any]] = []
-    for entry in hass.config_entries.async_entries(DOMAIN):
-        runtime = getattr(entry, "runtime_data", None)
+    runtimes = _runtimes(hass)
+    profiles = _merged_profiles(runtimes)
+    order = [slug for runtime in runtimes for slug in runtime.profiles]
+
+    for slug in order:
+        profile = profiles[slug]
+        # Family cards share one evaluated state, so the group is shown once,
+        # through the card whose rules represent it.
+        if not ui_data.is_primary(profiles, slug):
+            continue
+        runtime = _owner(runtimes, slug)
         if runtime is None:
             continue
-        for slug, profile in runtime.profiles.items():
-            # Family cards share one evaluated state, so the group is shown
-            # once, through the card whose rules represent it.
-            if not ui_data.is_primary(runtime.profiles, slug):
+        state = runtime.state(slug)
+        if state is None:
+            continue
+        data = state.as_dict()
+        members = ui_data.group_members(profiles, slug)
+        member_rows = [
+            {
+                "slug": member,
+                "name": profiles[member].name,
+                "ledger_count": len(runtime.ledger(member)),
+            }
+            for member in members
+        ]
+        ledger = [
+            transaction
+            for member in members
+            for transaction in runtime.ledger(member)
+        ]
+        manual_usage = runtime._group_usage(profile)
+        for service_id, service_data in data["services"].items():
+            if service_data.get("manual_discount", 0) <= 0:
                 continue
-            state = runtime.state(slug)
-            if state is None:
-                continue
-            data = state.as_dict()
-            members = runtime.group_members(profile)
-            member_rows = [
-                {
-                    "slug": member,
-                    "name": runtime.profiles[member].name,
-                    "ledger_count": len(runtime.ledger(member)),
-                }
-                for member in members
-            ]
-            ledger = [
-                transaction
-                for member in members
-                for transaction in runtime.ledger(member)
-            ]
-            manual_usage = runtime._group_usage(profile)
-            for service_id, service_data in data["services"].items():
-                if service_data.get("manual_discount", 0) <= 0:
-                    continue
-                suggestion = engine.suggest_assignments(
-                    profile,
-                    ledger,
-                    dt_util.utcnow(),
-                    service_id,
-                    service_data["discount"],
-                    manual_usage=manual_usage,
-                )
-                service_data["suggestions"] = suggestion["suggestions"]
-                service_data["suggestion_difference"] = (
-                    suggestion["suggestions"][0]["difference"]
-                    if suggestion["suggestions"]
-                    else suggestion["difference"]
-                )
-            last = data.get("last_transaction")
-            if last is not None:
-                benefit = next(
-                    (
-                        item
-                        for item in state.discounts
-                        if item["transaction_id"] == last["id"]
-                    ),
-                    None,
-                )
-                if benefit is not None:
-                    last["benefit"] = float(benefit["discount"])
-                    last["benefit_area_name"] = benefit.get("area_name")
-            data.update(
-                {
-                    "slug": slug,
-                    "name": profile.name,
-                    "brand": profile.brand,
-                    "group": (profile.group or "").strip(),
-                    "shared": len(members) > 1,
-                    "members": member_rows,
-                    "ledger_count": len(ledger),
-                    "unparsed": sum(
-                        runtime.unparsed.get(member, 0) for member in members
-                    ),
-                }
+            suggestion = engine.suggest_assignments(
+                profile,
+                ledger,
+                dt_util.utcnow(),
+                service_id,
+                service_data["discount"],
+                manual_usage=manual_usage,
             )
-            for member in members:
-                error = runtime.last_errors.get(member)
-                if error:
-                    data["last_error"] = error
-                    data["last_error_card"] = runtime.profiles[member].name
-                    break
-            cards.append(data)
+            service_data["suggestions"] = suggestion["suggestions"]
+            service_data["suggestion_difference"] = (
+                suggestion["suggestions"][0]["difference"]
+                if suggestion["suggestions"]
+                else suggestion["difference"]
+            )
+        last = data.get("last_transaction")
+        if last is not None:
+            benefit = next(
+                (
+                    item
+                    for item in state.discounts
+                    if item["transaction_id"] == last["id"]
+                ),
+                None,
+            )
+            if benefit is not None:
+                last["benefit"] = float(benefit["discount"])
+                last["benefit_area_name"] = benefit.get("area_name")
+        unparsed = 0
+        for member in members:
+            member_runtime = _owner(runtimes, member)
+            if member_runtime is not None:
+                unparsed += member_runtime.unparsed.get(member, 0)
+        data.update(
+            {
+                "slug": slug,
+                "name": profile.name,
+                "brand": profile.brand,
+                "group": (profile.group or "").strip(),
+                "shared": len(members) > 1,
+                "members": member_rows,
+                "ledger_count": len(ledger),
+                "unparsed": unparsed,
+            }
+        )
+        for member in members:
+            member_runtime = _owner(runtimes, member)
+            error = (
+                None
+                if member_runtime is None
+                else member_runtime.last_errors.get(member)
+            )
+            if error:
+                data["last_error"] = error
+                data["last_error_card"] = profiles[member].name
+                break
+        cards.append(data)
     connection.send_result(msg["id"], {"cards": cards})
 
 
@@ -1170,8 +1352,9 @@ async def _ws_transactions(
         connection.send_error(msg["id"], "not_found", str(err))
         return
 
-    profile = runtime.profiles[msg["card"]]
-    members = runtime.group_members(profile)
+    profiles = _merged_profiles(_runtimes(hass))
+    profile = profiles[msg["card"]]
+    members = ui_data.group_members(profiles, msg["card"])
     transactions = sorted(
         (
             transaction
@@ -1191,7 +1374,7 @@ async def _ws_transactions(
     items: list[dict[str, Any]] = []
     for transaction in transactions:
         data = transaction.to_dict()
-        owner = runtime.profiles.get(transaction.card_slug, profile)
+        owner = profiles.get(transaction.card_slug, profile)
         data["card_name"] = owner.name
         benefit = benefits.get(transaction.id)
         data["benefit"] = float(benefit["discount"]) if benefit else 0.0
@@ -1211,7 +1394,7 @@ async def _ws_transactions(
             "members": [
                 {
                     "slug": member,
-                    "name": runtime.profiles[member].name,
+                    "name": profiles[member].name,
                 }
                 for member in members
             ],
@@ -1239,7 +1422,7 @@ async def _ws_rules(hass: HomeAssistant, connection, msg: dict[str, Any]) -> Non
         connection.send_error(msg["id"], "not_found", "Card not found")
         return
     advanced = presets.advanced_from_data(dict(subentry.data))
-    learned = runtime.store.category_overrides(msg["card"])
+    learned = runtime.learned_category_overrides(msg["card"])
     if learned:
         overrides = dict(advanced.get("category_overrides") or {})
         for category, keywords in learned.items():
@@ -1357,8 +1540,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await _async_setup_panel(hass)
     _async_setup_websocket(hass)
 
-    runtime = CardBenefitRuntime(hass, entry)
-    await runtime.async_setup()
+    registry = _async_registry(hass)
+    runtime = CardBenefitRuntime(hass, entry, registry)
+    # Join the registry before loading, so a group that spans hubs is
+    # evaluated with this entry's cards as soon as they exist.
+    registry.async_register(runtime)
+    try:
+        await runtime.async_setup()
+    except Exception:
+        registry.async_unregister(runtime)
+        raise
     await async_setup_services(hass)
 
     entry.runtime_data = runtime
@@ -1375,6 +1566,10 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         runtime: CardBenefitRuntime | None = getattr(entry, "runtime_data", None)
         if runtime is not None:
             runtime.async_shutdown()
+            registry = hass.data.get(DOMAIN, {}).get("registry")
+            if isinstance(registry, CardBenefitRegistry):
+                # The remaining hubs take their groups back to their own cards.
+                registry.async_unregister(runtime)
     return unloaded
 
 
@@ -1386,6 +1581,16 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
 async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Reload the integration when options or a card subentry change."""
     await hass.config_entries.async_reload(entry.entry_id)
+
+
+def _async_registry(hass: HomeAssistant) -> CardBenefitRegistry:
+    """Return the registry shared by every set-up hub."""
+    data = hass.data.setdefault(DOMAIN, {})
+    registry = data.get("registry")
+    if not isinstance(registry, CardBenefitRegistry):
+        registry = CardBenefitRegistry(hass)
+        data["registry"] = registry
+    return registry
 
 
 def _resolve(hass: HomeAssistant, card: str) -> CardBenefitRuntime:

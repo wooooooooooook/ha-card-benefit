@@ -17,6 +17,7 @@ from custom_components.card_benefit import (
     _ws_transactions,
     engine,
 )
+from custom_components.card_benefit.group import CardLookup
 from custom_components.card_benefit.models import Transaction
 from tests.fixtures import KST, NOW, make_profile
 
@@ -78,8 +79,10 @@ class Store:
         return {}
 
 
-class Runtime:
+class Runtime(CardLookup):
     """The subset of CardBenefitRuntime the panel handlers use."""
+
+    _registry = None
 
     def __init__(self, profiles, states, ledgers) -> None:
         self.profiles = profiles
@@ -139,6 +142,7 @@ def family_setup():
     state = engine.evaluate(profiles["family_a"], group_ledger, NOW)
     runtime = Runtime(profiles, {"family_a": state}, ledgers)
     entry = SimpleNamespace(entry_id="entry_1", runtime_data=runtime)
+    runtime.entry = entry
     hass = SimpleNamespace(
         config_entries=SimpleNamespace(async_entries=lambda domain: [entry])
     )

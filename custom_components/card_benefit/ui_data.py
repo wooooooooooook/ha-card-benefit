@@ -4,7 +4,8 @@ Cards that share a ``group`` (family cards) share one benefit limit, one
 previous-month spend and one set of rules: the group is evaluated once, for the
 card whose slug sorts first. The panel therefore shows one screen per group
 instead of one screen per card, and the transactions of every member are
-listed together with the card that paid.
+listed together with the card that paid. A group can span notification hubs,
+so the panel passes the merged profiles of every set-up config entry here.
 """
 
 from __future__ import annotations
