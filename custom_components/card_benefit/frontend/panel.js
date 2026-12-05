@@ -277,9 +277,11 @@ class CardBenefitPanel extends HTMLElement {
         manual > 0 ? ` · 수동 보정 ${this._won(manual)}` : ""
       }</div>
       <div class="progress small"><span style="width:${rate}%"></span></div>
-      <div class="service-sub">자동 감지 ${this._won(
-        detected
-      )} · 소진 ${this._percent(rate)}</div>
+      <div class="service-sub">받은 혜택 ${this._won(
+        service.discount
+      )} · 자동 감지 ${this._won(detected)} · 소진 ${this._percent(
+        rate
+      )}</div>
       <div class="areas">${
         areaRows || '<div class="empty small">영역이 없습니다.</div>'
       }</div>

@@ -75,6 +75,11 @@ class ServiceState:
     areas: dict[str, AreaState] = field(default_factory=dict)
     manual_used: float = 0.0
 
+    @property
+    def discount(self) -> float:
+        """Return the discount earned in every area of the service."""
+        return sum(area.discount for area in self.areas.values())
+
     def as_dict(self) -> dict[str, Any]:
         """Return a JSON serialisable representation."""
         return {
@@ -82,6 +87,7 @@ class ServiceState:
             "name": self.name,
             "limit": self.limit,
             "used": self.used,
+            "discount": self.discount,
             "manual_used": self.manual_used,
             "detected_used": max(0.0, self.used - self.manual_used),
             "remaining": self.remaining,

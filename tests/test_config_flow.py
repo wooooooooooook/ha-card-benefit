@@ -169,6 +169,13 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     assert benefit.attributes["limit"] == 50_000
     assert benefit.attributes["remaining"] == 49_565
 
+    # The service sensor shows the 5% earned from the hospital transaction
+    # (8,700 × 5% = 435), separately from the manual usage input.
+    daily_benefit = _state(hass, entry, "sensor", "daily_plan_benefit")
+    assert float(daily_benefit.state) == 435
+    assert daily_benefit.attributes["used"] == 8_700
+    assert daily_benefit.attributes["remaining"] == 16_300
+
     # The hospital already consumed 8,700 of the Daily Plan limit, but the
     # manual correction input is a separate amount and stays at 0.
     daily_usage = _state(hass, entry, "number", "usage_daily_plan")
@@ -433,6 +440,7 @@ async def test_websocket_overview(hass: HomeAssistant, hass_ws_client):
     assert card["previous_month_spend"] == 900_000
     daily = card["services"]["daily_plan"]
     assert daily["used"] == 8_700
+    assert daily["discount"] == 435
     assert daily["manual_used"] == 0
     assert daily["detected_used"] == 8_700
     assert daily["areas"]["living"]["discount"] == 435

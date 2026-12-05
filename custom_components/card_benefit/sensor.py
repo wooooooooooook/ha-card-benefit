@@ -408,6 +408,75 @@ class ServiceRemainingSensor(CardBenefitEntity):
         return attributes
 
 
+class ServiceBenefitSensor(CardBenefitEntity):
+    """The discount earned through one benefit service."""
+
+    def __init__(self, runtime, entry_id, slug, profile, service_id: str) -> None:
+        service = profile.service(service_id)
+        label = _service_label(
+            service_id, service.name if service is not None else None
+        )
+        super().__init__(
+            runtime,
+            entry_id,
+            slug,
+            profile,
+            f"{service_id}_benefit",
+            f"{label} 받은 혜택",
+            unit="원",
+            icon="mdi:credit-card-check-outline",
+            state_class=SensorStateClass.TOTAL,
+        )
+        self._service_id = service_id
+
+    @property
+    def _service_state(self) -> ServiceState | None:
+        """Return the evaluated service."""
+        state = self._state
+        return None if state is None else state.services.get(self._service_id)
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the discount earned in the service."""
+        service = self._service_state
+        return None if service is None else service.discount
+
+    @property
+    def last_reset(self) -> datetime | None:
+        """Return the start of the current benefit period."""
+        state = self._state
+        if state is None:
+            return None
+        return datetime.combine(
+            state.period_start, time.min, tzinfo=self._profile.timezone
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return the service usage and per-area detail."""
+        service = self._service_state
+        state = self._state
+        attributes = dict(super().extra_state_attributes)
+        if service is None or state is None:
+            return attributes
+        attributes.update(self._period_attributes(state))
+        attributes.update(
+            {
+                "service": service.id,
+                "service_name": service.name,
+                "limit": service.limit,
+                "used": service.used,
+                "manual_used": service.manual_used,
+                "detected_used": max(0.0, service.used - service.manual_used),
+                "remaining": service.remaining,
+                "areas": {
+                    key: area.as_dict() for key, area in service.areas.items()
+                },
+            }
+        )
+        return attributes
+
+
 class AreaSpendableSensor(CardBenefitEntity):
     """How much can still be spent in one benefit area (detailed sensors)."""
 
@@ -499,10 +568,15 @@ async def async_setup_entry(
             ]
         )
         for service in profile.services:
-            entities.append(
-                ServiceRemainingSensor(
-                    runtime, entry.entry_id, slug, profile, service.id
-                )
+            entities.extend(
+                [
+                    ServiceRemainingSensor(
+                        runtime, entry.entry_id, slug, profile, service.id
+                    ),
+                    ServiceBenefitSensor(
+                        runtime, entry.entry_id, slug, profile, service.id
+                    ),
+                ]
             )
         if runtime.detailed_sensors:
             for service in profile.services:
