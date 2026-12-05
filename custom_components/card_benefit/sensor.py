@@ -341,7 +341,7 @@ class UnparsedSensor(CardBenefitEntity):
 
 
 class ServiceRemainingSensor(CardBenefitEntity):
-    """The remaining monthly limit of one benefit service."""
+    """The remaining monthly benefit limit of one benefit service."""
 
     def __init__(self, runtime, entry_id, slug, profile, service_id: str) -> None:
         service = profile.service(service_id)
@@ -354,9 +354,9 @@ class ServiceRemainingSensor(CardBenefitEntity):
             else 0.0
         )
         if rate > 0:
-            name = f"{name} 남은 한도 (최대 {rate * 100:g}% 적립)"
+            name = f"{name} 남은 혜택한도 (최대 {rate * 100:g}% 적립)"
         else:
-            name = f"{name} 남은 한도"
+            name = f"{name} 남은 혜택한도"
         super().__init__(
             runtime,
             entry_id,
@@ -396,8 +396,9 @@ class ServiceRemainingSensor(CardBenefitEntity):
                 "service_name": service.name,
                 "limit": service.limit,
                 "used": service.used,
+                "used_spend": service.used_spend,
                 "manual_used": service.manual_used,
-                "detected_used": max(0.0, service.used - service.manual_used),
+                "detected_used": service.detected_discount,
                 "spendable": service.spendable,
                 "next_reset": state.period_end.isoformat(),
                 "areas": {
@@ -466,8 +467,9 @@ class ServiceBenefitSensor(CardBenefitEntity):
                 "service_name": service.name,
                 "limit": service.limit,
                 "used": service.used,
+                "used_spend": service.used_spend,
                 "manual_used": service.manual_used,
-                "detected_used": max(0.0, service.used - service.manual_used),
+                "detected_used": service.detected_discount,
                 "manual_discount": service.manual_discount,
                 "detected_discount": service.detected_discount,
                 "remaining": service.remaining,

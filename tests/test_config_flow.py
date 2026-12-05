@@ -173,8 +173,9 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     # (8,700 × 5% = 435), separately from the manual usage input.
     daily_benefit = _state(hass, entry, "sensor", "daily_plan_benefit")
     assert float(daily_benefit.state) == 435
-    assert daily_benefit.attributes["used"] == 8_700
-    assert daily_benefit.attributes["remaining"] == 16_300
+    assert daily_benefit.attributes["used"] == 435
+    assert daily_benefit.attributes["used_spend"] == 8_700
+    assert daily_benefit.attributes["remaining"] == 24_565
 
     # The number input shows the benefit limit consumed by the hospital
     # transaction (8,700 × 5% = 435), not the transaction amount.
@@ -250,7 +251,7 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     assert response["area"] == "cafe"
     assert response["area"] == "cafe"
     assert response["discount"] == 500
-    assert response["remaining"] == 5_000
+    assert response["remaining"] == 9_500
 
     # Parsing the same message again keeps a single transaction.
     await hass.services.async_call(
@@ -484,13 +485,15 @@ async def test_websocket_overview(hass: HomeAssistant, hass_ws_client):
     assert card["unparsed"] == 0
     assert card["previous_month_spend"] == 900_000
     daily = card["services"]["daily_plan"]
-    assert daily["used"] == 8_700
+    assert daily["used"] == 435
+    assert daily["used_spend"] == 8_700
     assert daily["discount"] == 435
     assert daily["detected_discount"] == 435
     assert daily["manual_discount"] == 0
     assert daily["manual_used"] == 0
-    assert daily["detected_used"] == 8_700
+    assert daily["detected_used"] == 435
     assert daily["areas"]["living"]["discount"] == 435
+    assert daily["areas"]["living"]["used_spend"] == 8_700
     assert card["last_transaction"]["merchant"] == "서울아동병원"
 
     # A 1,300 won unassigned transaction can fill a 65 won benefit gap.

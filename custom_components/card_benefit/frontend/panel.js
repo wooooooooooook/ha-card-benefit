@@ -234,9 +234,10 @@ class CardBenefitPanel extends HTMLElement {
   _renderOverviewService(service) {
     const limit = Number(service.limit || 0);
     const used = Number(service.used || 0);
+    const spent = Number(service.used_spend || 0);
     const remaining = Number(service.remaining || 0);
     const manualBenefit = Number(service.manual_discount || 0);
-    const detected = Number(service.used || 0);
+    const detected = Number(service.used_spend || 0);
     const autoBenefit = Number(service.detected_discount || 0);
     const totalBenefit = Number(service.discount || 0);
     const benefitDiff = totalBenefit - autoBenefit;
@@ -266,7 +267,9 @@ class CardBenefitPanel extends HTMLElement {
             <strong>${escapeHtml(area.name || area.area)}</strong>
             <small>${this._percent(
               Number(area.rate || 0) * 100
-            )} 적립 · ${this._won(area.discount)} 혜택</small>
+            )} 적립 · ${this._won(area.discount)} 혜택 · ${this._won(
+              area.used_spend
+            )} 이용</small>
           </div>
           <div class="area-side">${escapeHtml(details.join(" · ")) || "한도 내 사용 가능"}</div>
         </div>`;
@@ -322,11 +325,13 @@ class CardBenefitPanel extends HTMLElement {
         )}</h3></div>
         <div class="service-remain"><strong>${this._won(
           remaining
-        )}</strong><span>남은 한도</span></div>
+        )}</strong><span>남은 혜택한도</span></div>
       </div>
-      <div class="service-meta">이용 <strong>${this._won(
+      <div class="service-meta">혜택 <strong>${this._won(
         used
-      )}</strong> / 이용한도 ${this._won(limit)}${
+      )}</strong> / 혜택한도 ${this._won(limit)} · 이용 ${this._won(
+        spent
+      )}${
         manualBenefit !== 0
           ? ` · 혜택 보정 ${this._signedWon(manualBenefit)}`
           : ""
@@ -334,7 +339,7 @@ class CardBenefitPanel extends HTMLElement {
       <div class="progress small"><span style="width:${rate}%"></span></div>
       <div class="service-sub">받은 혜택 ${this._won(
         totalBenefit
-      )} · 자동 감지 ${this._won(detected)} · 소진 ${this._percent(
+      )} · 이용 ${this._won(detected)} · 소진 ${this._percent(
         rate
       )}</div>
       ${suggestionBlock}

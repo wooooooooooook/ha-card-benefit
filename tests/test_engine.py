@@ -54,12 +54,12 @@ def test_missing_previous_spend_assumes_the_minimum_tier():
     assert state.previous_month_spend == 400_000
     assert state.previous_month_assumed is True
     assert state.tier_min_spend == 400_000
-    # The 40-80 tier only unlocks a 5,000 won Time Plan limit, so the
-    # 8,700 won cafe purchase is truncated to 500 won.
-    assert state.month_benefit == 500
+    # The 40-80 tier unlocks a 5,000 won Time Plan benefit limit, and
+    # the 8,700 won cafe purchase earns 870 won, so it is not truncated.
+    assert state.month_benefit == 870
     assert state.month_benefit_limit == 30_000
     assert state.services["time_plan"].limit == 5_000
-    assert state.services["time_plan"].areas["cafe"].used_spend == 5_000
+    assert state.services["time_plan"].areas["cafe"].used_spend == 8_700
 
 
 def test_previous_month_data_below_the_minimum_is_used_as_is():
@@ -94,13 +94,13 @@ def test_cafe_discount_with_tier_limit():
 
     time_plan = state.services["time_plan"]
     assert time_plan.limit == 10_000
-    assert time_plan.remaining == 1_300
+    assert time_plan.remaining == 9_130
 
     cafe = time_plan.areas["cafe"]
     assert cafe.discount == 870
     assert cafe.used_spend == 8700
     assert cafe.remaining_daily == 0
-    assert cafe.spendable == 13_000
+    assert cafe.spendable == 91_300
     assert cafe.spendable_per_transaction == 10_000
 
 
@@ -112,21 +112,22 @@ def test_per_transaction_cap():
     )
 
     cafe = state.services["time_plan"].areas["cafe"]
-    assert cafe.used_spend == 10_000
+    assert cafe.used_spend == 15_000
     assert cafe.discount == 1_000
-    assert state.services["time_plan"].remaining == 0
+    assert state.services["time_plan"].remaining == 9_000
 
 
-def test_service_limit_truncates_discount():
-    """A small tier limit truncates the eligible amount."""
+def test_service_limit_is_a_benefit_limit():
+    """The service limit caps the benefit, not the transaction amount."""
     profile = make_profile()
     state = engine.evaluate(
         profile, [previous_spend(400_000), tx(20_000, at(2), "스타벅스 강남")], NOW
     )
 
     assert state.services["time_plan"].limit == 5_000
-    assert state.services["time_plan"].used == 5_000
-    assert state.month_benefit == 500
+    assert state.services["time_plan"].used == 1_000
+    assert state.services["time_plan"].remaining == 4_000
+    assert state.month_benefit == 1_000
 
 
 def test_daily_count_limit():
@@ -217,9 +218,10 @@ def test_utilities_are_excluded_from_spend_but_discounted():
         ],
         NOW,
     )
-    # The 80-120 tier only unlocks a 10,000 won Monthly Plan limit.
-    assert state.month_benefit == 1_000
-    assert state.services["monthly_plan"].areas["utility"].discount == 1_000
+    # The 80-120 tier unlocks a 10,000 won Monthly Plan benefit limit,
+    # so the full 5,000 won utility discount is counted.
+    assert state.month_benefit == 5_000
+    assert state.services["monthly_plan"].areas["utility"].discount == 5_000
 
 
 def test_cancellation_restores_limits():
@@ -342,7 +344,7 @@ def test_family_group_shares_limits():
 
     assert state.previous_month_spend == 400_000
     assert state.month_benefit == 500
-    assert state.services["time_plan"].used == 5_000
+    assert state.services["time_plan"].used == 500
 
 
 def test_quote_reports_discount_and_remaining():
@@ -355,10 +357,10 @@ def test_quote_reports_discount_and_remaining():
 
     result = engine.quote(profile, ledger, candidate, NOW)
 
-    assert result["discount"] == 130
+    assert result["discount"] == 500
     assert result["service"] == "time_plan"
     assert result["area"] == "cafe"
-    assert result["remaining"] == 0
+    assert result["remaining"] == 8_630
     assert result["eligible"] is True
 
 

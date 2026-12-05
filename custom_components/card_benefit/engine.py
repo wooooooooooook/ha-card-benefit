@@ -64,7 +64,7 @@ class AreaState:
 
 @dataclass(slots=True)
 class ServiceState:
-    """The usage and remaining monthly limit of a benefit service."""
+    """The benefit usage and remaining monthly benefit limit of a service."""
 
     id: str
     name: str
@@ -82,6 +82,11 @@ class ServiceState:
         return sum(area.discount for area in self.areas.values())
 
     @property
+    def used_spend(self) -> float:
+        """Return the spend that earned the service benefit."""
+        return sum(area.used_spend for area in self.areas.values())
+
+    @property
     def discount(self) -> float:
         """Return the discount consumed from the benefit limit."""
         return max(0.0, self.detected_discount + self.manual_discount)
@@ -93,6 +98,7 @@ class ServiceState:
             "name": self.name,
             "limit": self.limit,
             "used": self.used,
+            "used_spend": self.used_spend,
             "discount": self.discount,
             "detected_discount": self.detected_discount,
             "manual_discount": self.manual_discount,
@@ -571,7 +577,7 @@ def evaluate(
         eligible = transaction.amount
         if area.per_txn_cap is not None:
             eligible = min(eligible, area.per_txn_cap)
-        base = min(eligible, remaining)
+        base = eligible
 
         plan_day = bool(
             profile.plan_day
@@ -601,14 +607,14 @@ def evaluate(
             )
             continue
 
-        service_used[service.id] = used + base
+        service_used[service.id] = used + discount
         month_benefit += discount
         daily_counts[daily_key] = daily_counts.get(daily_key, 0) + 1
         monthly_counts[monthly_key] = monthly_counts.get(monthly_key, 0) + 1
         if plan_day:
             plan_day_used.add(service.id)
 
-        state.used_spend += base
+        state.used_spend += transaction.amount
         state.discount += discount
         state.count_daily += 1
         state.count_monthly += 1
@@ -622,6 +628,7 @@ def evaluate(
                 "service": service.id,
                 "area": area.id,
                 "area_name": area.name,
+                "spent": transaction.amount,
                 "eligible": base,
                 "rate": rate,
                 "plan_day": plan_day,
