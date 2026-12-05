@@ -449,6 +449,15 @@ def advanced_defaults() -> dict[str, Any]:
     }
 
 
+def advanced_from_data(data: dict[str, Any]) -> dict[str, Any]:
+    """Return a card's advanced rules, using presets for missing keys."""
+    defaults = advanced_defaults()
+    return {
+        key: data.get(key, value)
+        for key, value in defaults.items()
+    }
+
+
 def merge_advanced(advanced: dict[str, Any]) -> dict[str, Any]:
     """Merge user JSON over the presets, keeping missing keys as defaults."""
     merged = advanced_defaults()

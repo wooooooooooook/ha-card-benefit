@@ -17,7 +17,7 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant.components import websocket_api
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigSubentry
 from homeassistant.core import Event, HomeAssistant, ServiceCall, SupportsResponse, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
@@ -27,7 +27,7 @@ from homeassistant.helpers.event import (
 )
 from homeassistant.util import dt as dt_util
 
-from . import categories, engine, parser, periods
+from . import builder, categories, engine, parser, periods
 from .const import (
     CONF_DETAILED_SENSORS,
     CONF_KEEP_DAYS,
@@ -247,6 +247,34 @@ class CardBenefitRuntime:
     def ledger(self, slug: str) -> list[Transaction]:
         """Return the transactions of a card."""
         return self.store.transactions(slug)
+
+    def subentry(self, slug: str) -> ConfigSubentry | None:
+        """Return the config subentry that owns a card."""
+        subentry_id = self.subentry_ids.get(slug)
+        if subentry_id is None:
+            return None
+        return self.entry.subentries.get(subentry_id)
+
+    async def async_set_rules(
+        self, slug: str, rules: dict[str, Any]
+    ) -> bool:
+        """Replace the advanced rules of a card and reload the entry."""
+        subentry = self.subentry(slug)
+        if subentry is None:
+            return False
+
+        data = dict(subentry.data)
+        data.update(presets.merge_advanced(rules))
+        try:
+            # Build first so invalid tiers, services or areas are rejected
+            # before Home Assistant stores and reloads the card.
+            builder.build_profile(data, dt_util.DEFAULT_TIME_ZONE)
+        except (AttributeError, KeyError, TypeError, ValueError) as err:
+            raise HomeAssistantError(f"Invalid rules: {err}") from err
+
+        return self.hass.config_entries.async_update_subentry(
+            self.entry, subentry, data=data
+        )
 
     def _period(self, profile: CardProfile) -> periods.Period:
         """Return the current benefit period in card time."""
@@ -706,6 +734,8 @@ def _async_setup_websocket(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, _ws_cards)
     websocket_api.async_register_command(hass, _ws_transactions)
     websocket_api.async_register_command(hass, _ws_update_transaction)
+    websocket_api.async_register_command(hass, _ws_rules)
+    websocket_api.async_register_command(hass, _ws_update_rules)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "card_benefit/cards"})
@@ -775,6 +805,75 @@ async def _ws_transactions(
         msg["id"],
         {"transactions": [transaction.to_dict() for transaction in transactions]},
     )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "card_benefit/rules",
+        vol.Required("card"): cv.string,
+    }
+)
+@websocket_api.async_response
+async def _ws_rules(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """Return the editable advanced rules of a card."""
+    try:
+        runtime = _resolve(hass, msg["card"])
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+        return
+
+    subentry = runtime.subentry(msg["card"])
+    if subentry is None:
+        connection.send_error(msg["id"], "not_found", "Card not found")
+        return
+    profile = runtime.profiles[msg["card"]]
+
+    connection.send_result(
+        msg["id"],
+        {
+            "rules": presets.advanced_from_data(dict(subentry.data)),
+            "services": [
+                {
+                    "id": service.id,
+                    "name": service.name,
+                    "areas": [
+                        {"id": area.id, "name": area.name}
+                        for area in service.areas
+                    ],
+                }
+                for service in profile.services
+            ],
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "card_benefit/update_rules",
+        vol.Required("card"): cv.string,
+        vol.Required("rules"): dict,
+    }
+)
+@websocket_api.async_response
+async def _ws_update_rules(
+    hass: HomeAssistant, connection, msg: dict[str, Any]
+) -> None:
+    """Replace the advanced rules of a card from the panel."""
+    try:
+        runtime = _resolve(hass, msg["card"])
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+        return
+
+    try:
+        updated = await runtime.async_set_rules(msg["card"], msg["rules"])
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "invalid_rules", str(err))
+        return
+    if not updated:
+        connection.send_error(msg["id"], "not_found", "Card not found")
+        return
+    connection.send_result(msg["id"], {"updated": True})
 
 
 @websocket_api.websocket_command(

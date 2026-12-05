@@ -12,6 +12,19 @@ const FLAG_LABELS = {
   promo: "타 프로모션",
 };
 
+const TAG_LABELS = {
+  ...FLAG_LABELS,
+};
+
+const WEEKDAYS = ["월", "화", "수", "목", "금", "토", "일"];
+
+const SERVICE_LABELS = {
+  time_plan: "타임플랜",
+  daily_plan: "데일리플랜",
+  monthly_plan: "먼슬리플랜",
+  movie: "영화",
+};
+
 function escapeHtml(value) {
   return String(value ?? "")
     .replace(/&/g, "&amp;")
@@ -46,6 +59,10 @@ class CardBenefitPanel extends HTMLElement {
     this._selected = null;
     this._status = "";
     this._loaded = false;
+    this._tab = "transactions";
+    this._rules = null;
+    this._serviceDefs = [];
+    this._rulesStatus = "";
   }
 
   set hass(hass) {
@@ -126,6 +143,11 @@ class CardBenefitPanel extends HTMLElement {
 
   _render() {
     if (!this._hass) return;
+    if (this._tab === "rules") {
+      this._renderRules();
+      return;
+    }
+
     const options = this._cards
       .map(
         (card) =>
@@ -200,6 +222,7 @@ class CardBenefitPanel extends HTMLElement {
         <div class="toolbar">
           <select id="card">${options}</select>
           <button id="refresh">새로고침</button>
+          <button id="rules">규칙 편집</button>
         </div>
         <p class="hint">행을 선택해 채널·태그·카테고리를 바꿉니다. 카테고리를 바꾸면 가맹점 자동 분류 대신 이 거래에만 적용됩니다.</p>
         <div class="status">${escapeHtml(this._status)}</div>
@@ -228,6 +251,15 @@ class CardBenefitPanel extends HTMLElement {
       refresh.addEventListener("click", async () => {
         this._status = "";
         await this._loadTransactions();
+      });
+    }
+
+    const rules = this.shadowRoot.getElementById("rules");
+    if (rules) {
+      rules.addEventListener("click", async () => {
+        this._tab = "rules";
+        this._rulesStatus = "";
+        await this._loadRules();
       });
     }
 
@@ -305,6 +337,713 @@ class CardBenefitPanel extends HTMLElement {
         </div>
       </div>
     `;
+  }
+
+  _cardOptions() {
+    return this._cards
+      .map(
+        (card) =>
+          `<option value="${escapeHtml(card.slug)}"${
+            card.slug === this._card ? " selected" : ""
+          }>${escapeHtml(card.name)} (${escapeHtml(card.slug)})</option>`
+      )
+      .join("");
+  }
+
+  _serviceName(serviceId) {
+    const item = this._serviceDefs.find((entry) => entry.id === serviceId);
+    return SERVICE_LABELS[serviceId] || (item ? item.name : serviceId);
+  }
+
+  _checkedGroup(values, options, kind, attrs = "", numeric = false, labeler = null) {
+    const selected = new Set((values || []).map(String));
+    return options
+      .map((option) => {
+        const value = typeof option === "string" ? option : String(option.id);
+        const label =
+          typeof option === "string"
+            ? labeler
+              ? labeler(value)
+              : value
+            : String(option.name || value);
+        return `<label class="check"><input type="checkbox" data-kind="${kind}" ${attrs} data-value="${escapeHtml(
+          value
+        )}"${numeric ? ' data-numeric="1"' : ""}${
+          selected.has(value) ? " checked" : ""
+        }>${escapeHtml(label)}</label>`;
+      })
+      .join("");
+  }
+
+  async _loadRules() {
+    if (!this._card) {
+      this._rules = null;
+      this._rulesStatus = "카드를 먼저 추가하세요.";
+      this._renderRules();
+      return;
+    }
+    this._rules = null;
+    this._rulesStatus = "규칙을 불러오는 중...";
+    this._renderRules();
+    try {
+      const data = await this._ws({
+        type: "card_benefit/rules",
+        card: this._card,
+      });
+      this._rules = data.rules || null;
+      this._serviceDefs = data.services || [];
+      this._rulesStatus = "";
+      this._renderRules();
+    } catch (err) {
+      this._rulesStatus = `규칙 불러오기 실패: ${err.message || err}`;
+      this._renderRules();
+    }
+  }
+
+  _renderRules() {
+    if (!this._hass) return;
+    const rules = this._rules;
+    const tiers = rules && Array.isArray(rules.tiers) ? rules.tiers : [];
+    const services = rules && Array.isArray(rules.services) ? rules.services : [];
+    const exclusions =
+      rules && Array.isArray(rules.exclusions) ? rules.exclusions : [];
+    const overrides =
+      rules && typeof rules.category_overrides === "object" &&
+      rules.category_overrides
+        ? rules.category_overrides
+        : {};
+
+    const serviceIds = Array.from(
+      new Set([
+        ...this._serviceDefs.map((service) => service.id),
+        ...tiers.flatMap((tier) => Object.keys(tier.limits || {})),
+      ])
+    );
+
+    const tierRows = tiers
+      .map((tier, i) => {
+        const limits = tier.limits || {};
+        const limitInputs = serviceIds
+          .map(
+            (serviceId) =>
+              `<label class="limit"><span>${escapeHtml(
+                this._serviceName(serviceId)
+              )}</span><input type="number" min="0" step="100" value="${escapeHtml(
+                limits[serviceId] ?? 0
+              )}" data-kind="tier-limit" data-i="${i}" data-service="${escapeHtml(
+                serviceId
+              )}"></label>`
+          )
+          .join("");
+        return `<tr>
+          <td><input type="number" min="0" step="10000" value="${escapeHtml(
+            tier.min_spend ?? 0
+          )}" data-kind="tier" data-i="${i}" data-field="min_spend"></td>
+          <td><div class="limits">${limitInputs}</div></td>
+          <td><input type="number" min="0" step="1000" value="${escapeHtml(
+            tier.monthly_cap ?? 0
+          )}" data-kind="tier" data-i="${i}" data-field="monthly_cap"></td>
+          <td><input type="number" min="0" step="1000" value="${escapeHtml(
+            tier.reward ?? 0
+          )}" data-kind="tier" data-i="${i}" data-field="reward"></td>
+          <td><button class="icon" data-action="del-tier" data-i="${i}" title="구간 삭제">×</button></td>
+        </tr>`;
+      })
+      .join("");
+
+    const serviceBlocks = services
+      .map((service, s) => {
+        const areas = Array.isArray(service.areas) ? service.areas : [];
+        const areaBlocks = areas
+          .map((area, a) => {
+            const attrs = `data-s="${s}" data-a="${a}"`;
+            const categoryChecks = this._checkedGroup(
+              area.categories,
+              this._categories,
+              "area-category",
+              attrs
+            );
+            const channelChecks = this._checkedGroup(
+              area.channels,
+              Object.keys(CHANNEL_LABELS),
+              "area-channel",
+              attrs,
+              false,
+              (value) => CHANNEL_LABELS[value]
+            );
+            const weekdayChecks = this._checkedGroup(
+              area.weekdays,
+              WEEKDAYS.map((name, index) => ({ id: index, name })),
+              "area-weekday",
+              attrs,
+              true
+            );
+            const optional = (value) =>
+              value === null || value === undefined ? "" : value;
+            return `<div class="area">
+              <div class="area-head">
+                <strong>${escapeHtml(area.name || area.id || "영역")}</strong>
+                <button class="icon" data-action="del-area" data-s="${s}" data-a="${a}" title="영역 삭제">×</button>
+              </div>
+              <div class="grid">
+                <label>ID<input type="text" value="${escapeHtml(
+                  area.id || ""
+                )}" data-kind="area" data-s="${s}" data-a="${a}" data-field="id"></label>
+                <label>이름<input type="text" value="${escapeHtml(
+                  area.name || ""
+                )}" data-kind="area" data-s="${s}" data-a="${a}" data-field="name"></label>
+                <label>우선순위<input type="number" step="1" value="${escapeHtml(
+                  area.priority ?? 0
+                )}" data-kind="area" data-s="${s}" data-a="${a}" data-field="priority"></label>
+                <label>적립률 %<input type="number" min="0" step="0.1" value="${escapeHtml(
+                  Number((Number(area.rate || 0) * 100).toFixed(2))
+                )}" data-kind="area" data-s="${s}" data-a="${a}" data-field="rate"></label>
+                <label>고정 할인<input type="number" min="0" step="100" value="${escapeHtml(
+                  optional(area.fixed_amount)
+                )}" data-kind="area" data-s="${s}" data-a="${a}" data-field="fixed_amount"></label>
+                <label>1회 상한<input type="number" min="0" step="100" value="${escapeHtml(
+                  optional(area.per_txn_cap)
+                )}" data-kind="area" data-s="${s}" data-a="${a}" data-field="per_txn_cap"></label>
+                <label>최소 결제<input type="number" min="0" step="100" value="${escapeHtml(
+                  optional(area.min_amount)
+                )}" data-kind="area" data-s="${s}" data-a="${a}" data-field="min_amount"></label>
+                <label>일 횟수<input type="number" min="0" step="1" value="${escapeHtml(
+                  optional(area.daily_count)
+                )}" data-kind="area" data-s="${s}" data-a="${a}" data-field="daily_count"></label>
+                <label>월 횟수<input type="number" min="0" step="1" value="${escapeHtml(
+                  optional(area.monthly_count)
+                )}" data-kind="area" data-s="${s}" data-a="${a}" data-field="monthly_count"></label>
+                <label>시작<input type="time" value="${escapeHtml(
+                  area.start || ""
+                )}" data-kind="area" data-s="${s}" data-a="${a}" data-field="start"></label>
+                <label>종료<input type="time" value="${escapeHtml(
+                  area.end || ""
+                )}" data-kind="area" data-s="${s}" data-a="${a}" data-field="end"></label>
+              </div>
+              <label class="wide">제외 문구 (쉼표 구분)<input type="text" value="${escapeHtml(
+                (area.exclude_keywords || []).join(", ")
+              )}" data-kind="area" data-s="${s}" data-a="${a}" data-field="exclude_keywords"></label>
+              <div class="checks"><span>카테고리</span>${categoryChecks}</div>
+              <div class="checks"><span>채널</span>${channelChecks}</div>
+              <div class="checks"><span>요일</span>${weekdayChecks}</div>
+            </div>`;
+          })
+          .join("");
+
+        return `<div class="service">
+          <div class="service-head">
+            <label>ID<input type="text" value="${escapeHtml(
+              service.id || ""
+            )}" data-kind="service" data-s="${s}" data-field="id"></label>
+            <label>이름<input type="text" value="${escapeHtml(
+              service.name || ""
+            )}" data-kind="service" data-s="${s}" data-field="name"></label>
+            <button data-action="add-area" data-s="${s}">+ 영역 추가</button>
+            <button class="danger" data-action="del-service" data-s="${s}">서비스 삭제</button>
+          </div>
+          ${areaBlocks || '<div class="empty small">영역이 없습니다.</div>'}
+        </div>`;
+      })
+      .join("");
+
+    const exclusionBlocks = exclusions
+      .map((rule, i) => {
+        const attrs = `data-i="${i}"`;
+        const tagChecks = this._checkedGroup(
+          rule.tags,
+          Object.keys(TAG_LABELS),
+          "exclusion-tag",
+          attrs,
+          false,
+          (value) => TAG_LABELS[value]
+        );
+        const categoryChecks = this._checkedGroup(
+          rule.categories,
+          this._categories,
+          "exclusion-category",
+          attrs
+        );
+        return `<div class="rule-row">
+          <div class="service-head">
+            <label>ID<input type="text" value="${escapeHtml(
+              rule.id || ""
+            )}" data-kind="exclusion" data-i="${i}" data-field="id"></label>
+            <label>이름<input type="text" value="${escapeHtml(
+              rule.name || ""
+            )}" data-kind="exclusion" data-i="${i}" data-field="name"></label>
+            <button class="icon" data-action="del-exclusion" data-i="${i}" title="제외 규칙 삭제">×</button>
+          </div>
+          <div class="grid">
+            <label class="wide">문구 키워드 (쉼표 구분)<input type="text" value="${escapeHtml(
+              (rule.keywords || []).join(", ")
+            )}" data-kind="exclusion" data-i="${i}" data-field="keywords"></label>
+            <label class="wide">거래 종류 (쉼표 구분)<input type="text" value="${escapeHtml(
+              (rule.kinds || []).join(", ")
+            )}" data-kind="exclusion" data-i="${i}" data-field="kinds"></label>
+          </div>
+          <div class="checks"><span>태그</span>${tagChecks}</div>
+          <div class="checks"><span>카테고리</span>${categoryChecks}</div>
+          <div class="checks"><span>제외</span>
+            <label class="check"><input type="checkbox" data-kind="exclusion" data-i="${i}" data-field="exclude_qualifying"${rule.exclude_qualifying ? " checked" : ""}>전월 실적 제외</label>
+            <label class="check"><input type="checkbox" data-kind="exclusion" data-i="${i}" data-field="exclude_discount"${rule.exclude_discount ? " checked" : ""}>혜택 할인 제외</label>
+          </div>
+        </div>`;
+      })
+      .join("");
+
+    const overrideCategories = Array.from(
+      new Map(
+        [...this._categories, ...Object.keys(overrides).map((id) => ({ id, name: this._categoryName(id) }))].map(
+          (category) => [category.id, category]
+        )
+      ).values()
+    );
+    const overrideBlocks = Object.entries(overrides)
+      .map(([category, targets], i) => {
+        const options = overrideCategories
+          .map(
+            (item) =>
+              `<option value="${escapeHtml(item.id)}"${
+                item.id === category ? " selected" : ""
+              }>${escapeHtml(item.name)} (${escapeHtml(item.id)})</option>`
+          )
+          .join("");
+        const checks = this._checkedGroup(
+          targets,
+          this._categories,
+          "override-category",
+          `data-o="${i}"`
+        );
+        return `<div class="rule-row">
+          <div class="service-head">
+            <label>가맹점 카테고리<select data-kind="override" data-i="${i}" data-field="category">${options}</select></label>
+            <button class="icon" data-action="del-override" data-category="${escapeHtml(
+              category
+            )}" title="보정 삭제">×</button>
+          </div>
+          <div class="checks"><span>이 거래에 적용할 카테고리</span>${checks}</div>
+        </div>`;
+      })
+      .join("");
+
+    const body = rules
+      ? `
+        <details class="section" open>
+          <summary>전월 실적 구간</summary>
+          <div class="section-body">
+            <div class="table-wrap"><table class="tiers"><thead><tr><th>최소 실적</th><th>서비스별 월 한도</th><th>월 최대 혜택</th><th>리워드</th><th></th></tr></thead><tbody>${tierRows}</tbody></table></div>
+            <button data-action="add-tier">+ 구간 추가</button>
+          </div>
+        </details>
+        <details class="section" open>
+          <summary>서비스·영역</summary>
+          <div class="section-body">
+            ${serviceBlocks || '<div class="empty small">서비스가 없습니다. 아래 버튼으로 추가하세요.</div>'}
+            <button data-action="add-service">+ 서비스 추가</button>
+          </div>
+        </details>
+        <details class="section">
+          <summary>제외 규칙</summary>
+          <div class="section-body">
+            ${exclusionBlocks || '<div class="empty small">제외 규칙이 없습니다.</div>'}
+            <button data-action="add-exclusion">+ 제외 규칙 추가</button>
+          </div>
+        </details>
+        <details class="section">
+          <summary>카테고리 보정</summary>
+          <div class="section-body">
+            <p class="hint">가맹점 자동 분류가 어려울 때, 특정 카테고리 가맹점을 다른 카테고리로 취급합니다.</p>
+            ${overrideBlocks || '<div class="empty small">카테고리 보정이 없습니다.</div>'}
+            <button data-action="add-override">+ 카테고리 보정 추가</button>
+          </div>
+        </details>`
+      : `<div class="empty">${escapeHtml(
+          this._rulesStatus || "규칙이 없습니다."
+        )}</div>`;
+
+    this.shadowRoot.innerHTML = `
+      <style>
+        :host {
+          display: block;
+          min-height: 100vh;
+          background: var(--primary-background-color);
+          color: var(--primary-text-color);
+          font-family: var(--paper-font-body1_-_font-family, Roboto, sans-serif);
+        }
+        .wrap { max-width: 1180px; margin: 0 auto; padding: 24px 16px 64px; }
+        h1 { font-size: 24px; font-weight: 500; margin: 0 0 16px; }
+        .toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 8px; }
+        select, button, input {
+          font: inherit; color: var(--primary-text-color);
+          background: var(--card-background-color);
+          border: 1px solid var(--divider-color);
+          border-radius: 6px; padding: 8px 10px;
+        }
+        button { cursor: pointer; }
+        button.primary { background: var(--primary-color); color: var(--text-primary-color); border-color: var(--primary-color); }
+        button.danger { color: var(--error-color); }
+        button.icon { padding: 4px 9px; border-color: transparent; background: transparent; font-size: 18px; }
+        .hint { color: var(--secondary-text-color); font-size: 13px; margin: 8px 0 20px; }
+        .status { min-height: 20px; color: var(--secondary-text-color); font-size: 13px; margin: 8px 0; }
+        .section { background: var(--card-background-color); border-radius: 8px; margin: 16px 0; overflow: hidden; }
+        .section summary { cursor: pointer; padding: 14px 16px; font-weight: 500; background: var(--secondary-background-color); }
+        .section-body { padding: 16px; }
+        .table-wrap { overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; }
+        th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--divider-color); vertical-align: top; }
+        th { color: var(--secondary-text-color); font-weight: 500; font-size: 13px; }
+        td input { width: 100%; box-sizing: border-box; }
+        .limits { display: flex; flex-wrap: wrap; gap: 6px 12px; }
+        .limit { display: inline-flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--secondary-text-color); }
+        .limit input { width: 90px; }
+        .service, .rule-row, .area { border: 1px solid var(--divider-color); border-radius: 8px; padding: 12px; margin: 12px 0; }
+        .service { background: var(--secondary-background-color); }
+        .area { background: var(--card-background-color); }
+        .service-head, .area-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; margin-bottom: 12px; }
+        .service-head label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--secondary-text-color); }
+        .area-head { justify-content: space-between; align-items: center; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px 14px; }
+        .grid label, .wide { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--secondary-text-color); }
+        .grid input, .wide input { width: 100%; box-sizing: border-box; }
+        .wide { margin-top: 10px; }
+        .checks { display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; margin-top: 10px; }
+        .checks > span { min-width: 70px; color: var(--secondary-text-color); font-size: 13px; }
+        label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--primary-text-color); }
+        label.check input { padding: 0; }
+        .empty { padding: 24px; color: var(--secondary-text-color); }
+        .empty.small { padding: 12px 0; }
+        .actions { display: flex; gap: 8px; margin-top: 24px; }
+        @media (max-width: 760px) {
+          .wrap { padding: 16px 10px 48px; }
+        }
+      </style>
+      <div class="wrap">
+        <h1>카드 혜택 규칙</h1>
+        <div class="toolbar">
+          <select id="card">${this._cardOptions()}</select>
+          <button id="refresh">새로고침</button>
+          <button id="back">거래 보기</button>
+          <button class="primary" id="save-rules">규칙 저장</button>
+        </div>
+        <p class="hint">전월 실적 구간, 서비스별 한도, 카테고리·채널·시간·횟수, 제외 규칙과 카테고리 보정을 폼에서 바로 수정합니다. 저장하면 즉시 다시 계산됩니다.</p>
+        <div class="status">${escapeHtml(this._rulesStatus)}</div>
+        ${body}
+        <div class="actions"><button class="primary" id="save-rules-bottom">규칙 저장</button></div>
+      </div>
+    `;
+
+    this._attachRulesEvents();
+  }
+
+  _attachRulesEvents() {
+    const card = this.shadowRoot.getElementById("card");
+    if (card) {
+      card.addEventListener("change", async (event) => {
+        this._card = event.target.value;
+        this._rules = null;
+        this._rulesStatus = "";
+        await this._loadRules();
+      });
+    }
+
+    const refresh = this.shadowRoot.getElementById("refresh");
+    if (refresh) {
+      refresh.addEventListener("click", async () => {
+        this._rulesStatus = "";
+        await this._loadRules();
+      });
+    }
+
+    const back = this.shadowRoot.getElementById("back");
+    if (back) {
+      back.addEventListener("click", () => {
+        this._tab = "transactions";
+        this._rulesStatus = "";
+        this._render();
+      });
+    }
+
+    for (const id of ["save-rules", "save-rules-bottom"]) {
+      const save = this.shadowRoot.getElementById(id);
+      if (save) {
+        save.addEventListener("click", async () => {
+          await this._saveRules();
+        });
+      }
+    }
+
+    this.shadowRoot.querySelectorAll("button[data-action]").forEach((button) => {
+      button.addEventListener("click", () => {
+        this._ruleAction(button.dataset.action, button);
+      });
+    });
+  }
+
+  _collectRules() {
+    if (!this._rules) return null;
+    const root = this.shadowRoot;
+    const rules = JSON.parse(JSON.stringify(this._rules));
+    const number = (value) => {
+      const parsed = Number(value);
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+    const optional = (value) => {
+      const text = String(value ?? "").trim();
+      if (!text) return null;
+      const parsed = Number(text);
+      return Number.isFinite(parsed) ? parsed : null;
+    };
+    const list = (value) =>
+      String(value ?? "")
+        .split(",")
+        .map((item) => item.trim())
+        .filter(Boolean);
+    const checked = (selector) =>
+      Array.from(root.querySelectorAll(selector)).map(
+        (element) => element.dataset.value
+      );
+    const field = (kind, attrs, name) => {
+      const element = root.querySelector(
+        `[data-kind="${kind}"]${attrs}[data-field="${name}"]`
+      );
+      return element ? element.value : "";
+    };
+
+    rules.tiers = (rules.tiers || []).map((tier, i) => {
+      const attrs = `[data-i="${i}"]`;
+      const limits = {};
+      root
+        .querySelectorAll(`[data-kind="tier-limit"]${attrs}`)
+        .forEach((element) => {
+          limits[element.dataset.service] = number(element.value);
+        });
+      return {
+        ...tier,
+        min_spend: number(field("tier", attrs, "min_spend")),
+        monthly_cap: number(field("tier", attrs, "monthly_cap")),
+        reward: number(field("tier", attrs, "reward")),
+        limits,
+      };
+    });
+
+    rules.services = (rules.services || []).map((service, s) => ({
+      ...service,
+      id: String(field("service", `[data-s="${s}"]`, "id")).trim(),
+      name: String(field("service", `[data-s="${s}"]`, "name")).trim(),
+      areas: (service.areas || []).map((area, a) => {
+        const attrs = `[data-s="${s}"][data-a="${a}"]`;
+        const next = {
+          ...area,
+          id: String(field("area", attrs, "id")).trim(),
+          name: String(field("area", attrs, "name")).trim(),
+          rate: number(field("area", attrs, "rate")) / 100,
+          priority: number(field("area", attrs, "priority")),
+          categories: checked(
+            `[data-kind="area-category"]${attrs}:checked`
+          ),
+          channels: checked(`[data-kind="area-channel"]${attrs}:checked`),
+          weekdays: checked(
+            `[data-kind="area-weekday"]${attrs}:checked`
+          ).map(Number),
+          exclude_keywords: list(field("area", attrs, "exclude_keywords")),
+        };
+        for (const key of [
+          "fixed_amount",
+          "per_txn_cap",
+          "min_amount",
+          "daily_count",
+          "monthly_count",
+        ]) {
+          const value = optional(field("area", attrs, key));
+          if (value === null) delete next[key];
+          else next[key] = value;
+        }
+        for (const key of ["start", "end"]) {
+          const value = String(field("area", attrs, key)).trim();
+          if (!value) delete next[key];
+          else next[key] = value;
+        }
+        if (!next.categories.length) delete next.categories;
+        if (!next.channels.length) delete next.channels;
+        if (!next.weekdays.length) delete next.weekdays;
+        return next;
+      }),
+    }));
+
+    rules.exclusions = (rules.exclusions || []).map((rule, i) => {
+      const attrs = `[data-i="${i}"]`;
+      const checkbox = (name) => {
+        const element = root.querySelector(
+          `[data-kind="exclusion"]${attrs}[data-field="${name}"]`
+        );
+        return Boolean(element && element.checked);
+      };
+      return {
+        ...rule,
+        id: String(field("exclusion", attrs, "id")).trim(),
+        name: String(field("exclusion", attrs, "name")).trim(),
+        keywords: list(field("exclusion", attrs, "keywords")),
+        kinds: list(field("exclusion", attrs, "kinds")),
+        tags: checked(`[data-kind="exclusion-tag"]${attrs}:checked`),
+        categories: checked(
+          `[data-kind="exclusion-category"]${attrs}:checked`
+        ),
+        exclude_qualifying: checkbox("exclude_qualifying"),
+        exclude_discount: checkbox("exclude_discount"),
+      };
+    });
+
+    const overrides = {};
+    root
+      .querySelectorAll(
+        '[data-kind="override"][data-field="category"]'
+      )
+      .forEach((select) => {
+        if (!select.value) return;
+        overrides[select.value] = checked(
+          `[data-kind="override-category"][data-o="${select.dataset.i}"]:checked`
+        );
+      });
+    rules.category_overrides = overrides;
+
+    return rules;
+  }
+
+  _ruleAction(action, button) {
+    const rules = this._collectRules();
+    if (!rules) return;
+    const i = Number(button.dataset.i);
+    const s = Number(button.dataset.s);
+    const a = Number(button.dataset.a);
+
+    switch (action) {
+      case "add-tier":
+        rules.tiers.push({
+          min_spend:
+            Number(rules.tiers[rules.tiers.length - 1]?.min_spend || 0) +
+            100000,
+          monthly_cap: 0,
+          reward: 0,
+          limits: Object.fromEntries(
+            (rules.services || []).map((service) => [service.id, 0])
+          ),
+        });
+        break;
+      case "del-tier":
+        if (rules.tiers.length <= 1) {
+          this._rulesStatus = "전월 실적 구간은 최소 1개가 필요합니다.";
+          break;
+        }
+        rules.tiers.splice(i, 1);
+        break;
+      case "add-service": {
+        const ids = new Set((rules.services || []).map((service) => service.id));
+        let number = 1;
+        while (ids.has(`service_${number}`)) number += 1;
+        rules.services.push({
+          id: `service_${number}`,
+          name: "새 서비스",
+          areas: [],
+        });
+        break;
+      }
+      case "del-service": {
+        const service = rules.services[s];
+        if (!service) break;
+        rules.services.splice(s, 1);
+        for (const tier of rules.tiers) {
+          if (tier.limits) delete tier.limits[service.id];
+        }
+        break;
+      }
+      case "add-area": {
+        const service = rules.services[s];
+        if (!service) break;
+        const ids = new Set((service.areas || []).map((area) => area.id));
+        let number = 1;
+        while (ids.has(`area_${number}`)) number += 1;
+        service.areas = Array.isArray(service.areas) ? service.areas : [];
+        service.areas.push({
+          id: `area_${number}`,
+          name: "새 영역",
+          categories: [],
+          rate: 0.05,
+          per_txn_cap: 50000,
+          channels: ["offline"],
+          priority: 10,
+        });
+        break;
+      }
+      case "del-area":
+        if (rules.services[s]?.areas) rules.services[s].areas.splice(a, 1);
+        break;
+      case "add-exclusion": {
+        rules.exclusions = Array.isArray(rules.exclusions)
+          ? rules.exclusions
+          : [];
+        const ids = new Set(rules.exclusions.map((rule) => rule.id));
+        let number = 1;
+        while (ids.has(`exclusion_${number}`)) number += 1;
+        rules.exclusions.push({
+          id: `exclusion_${number}`,
+          name: "새 제외 규칙",
+          keywords: [],
+          kinds: [],
+          tags: [],
+          categories: [],
+          exclude_qualifying: false,
+          exclude_discount: true,
+        });
+        break;
+      }
+      case "del-exclusion":
+        rules.exclusions.splice(i, 1);
+        break;
+      case "add-override": {
+        const category = this._categories.find(
+          (item) => !(item.id in (rules.category_overrides || {}))
+        );
+        if (!category) {
+          this._rulesStatus = "추가할 카테고리가 없습니다.";
+          break;
+        }
+        rules.category_overrides[category.id] = [];
+        break;
+      }
+      case "del-override":
+        delete rules.category_overrides[button.dataset.category];
+        break;
+      default:
+        return;
+    }
+
+    this._rules = rules;
+    this._renderRules();
+  }
+
+  async _saveRules() {
+    const rules = this._collectRules();
+    if (!rules) return;
+    this._rulesStatus = "저장 중...";
+    this._renderRules();
+    try {
+      await this._ws({
+        type: "card_benefit/update_rules",
+        card: this._card,
+        rules,
+      });
+      const data = await this._ws({
+        type: "card_benefit/rules",
+        card: this._card,
+      });
+      this._rules = data.rules || null;
+      this._serviceDefs = data.services || [];
+      this._rulesStatus = "저장했습니다. 새 규칙으로 다시 계산됩니다.";
+      this._renderRules();
+    } catch (err) {
+      this._rulesStatus = `저장 실패: ${err.message || err}`;
+      this._renderRules();
+    }
   }
 
   async _save() {

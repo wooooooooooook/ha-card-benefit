@@ -263,6 +263,51 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     assert float(benefit.state) == 870
 
 
+async def test_panel_rules_edit(hass: HomeAssistant, hass_ws_client):
+    """The panel reads and saves the advanced rules of a card."""
+    entry = await _create_entry(hass)
+    await _add_card(hass, entry, slug="shinhan_0330")
+    client = await hass_ws_client(hass)
+
+    await client.send_json(
+        {"id": 1, "type": "card_benefit/rules", "card": "shinhan_0330"}
+    )
+    result = await client.receive_json()
+    assert result["success"] is True
+    rules = result["result"]["rules"]
+    assert rules["tiers"]
+    assert any(
+        service["id"] == "time_plan"
+        for service in result["result"]["services"]
+    )
+
+    tier = next(item for item in rules["tiers"] if item["min_spend"] == 800_000)
+    tier.setdefault("limits", {})["time_plan"] = 12_000
+    await client.send_json(
+        {
+            "id": 2,
+            "type": "card_benefit/update_rules",
+            "card": "shinhan_0330",
+            "rules": rules,
+        }
+    )
+    updated = await client.receive_json()
+    assert updated["success"] is True
+    await hass.async_block_till_done()
+
+    entry = hass.config_entries.async_get_entry(entry.entry_id)
+    assert entry is not None
+    card = next(
+        subentry
+        for subentry in entry.subentries.values()
+        if subentry.data.get("slug") == "shinhan_0330"
+    )
+    saved = next(
+        item for item in card.data["tiers"] if item["min_spend"] == 800_000
+    )
+    assert saved["limits"]["time_plan"] == 12_000
+
+
 async def test_websocket_transaction_edit(hass: HomeAssistant, hass_ws_client):
     """The panel lists a transaction and replaces its tags and category."""
     entry = await _create_entry(hass)
