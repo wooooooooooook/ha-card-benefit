@@ -238,6 +238,54 @@ class CardBenefitRuntime:
         """Return the transactions of a card."""
         return self.store.transactions(slug)
 
+    def _tier_month(self, profile: CardProfile) -> tuple[str, date]:
+        """Return the previous month key and its first day in card time."""
+        tz = profile.timezone or dt_util.DEFAULT_TIME_ZONE
+        start, _ = periods.previous_month_bounds(dt_util.utcnow(), tz)
+        return periods.month_key(start), start
+
+    def missing_previous_spend(self, slug: str) -> float:
+        """Return the previous-month spend entered by hand."""
+        profile = self.profiles[slug]
+        key, _ = self._tier_month(profile)
+        transaction_id = f"manual-{slug}-{key}"
+        return sum(
+            transaction.amount
+            for transaction in self.store.transactions(slug)
+            if transaction.id == transaction_id
+        )
+
+    async def async_set_missing_previous_spend(
+        self, slug: str, amount: float
+    ) -> None:
+        """Set the additional previous-month spend entered by hand."""
+        profile = self.profiles[slug]
+        key, start = self._tier_month(profile)
+        transaction_id = f"manual-{slug}-{key}"
+        transactions = [
+            transaction
+            for transaction in self.store.transactions(slug)
+            if transaction.id != transaction_id
+        ]
+        if amount > 0:
+            tz = profile.timezone or dt_util.DEFAULT_TIME_ZONE
+            transactions.append(
+                Transaction(
+                    id=transaction_id,
+                    occurred_at=datetime.combine(
+                        start.replace(day=15), time(hour=12), tzinfo=tz
+                    ),
+                    amount=float(amount),
+                    merchant="전월 누락 실적 수동 입력",
+                    card_slug=slug,
+                    tags={"adjustment", "manual"},
+                    manual=True,
+                )
+            )
+        self.store.set_transactions(slug, transactions)
+        self.async_recompute()
+        self.store.async_save()
+
     def _write_ledger(self, slug: str, transactions: list[Transaction]) -> None:
         """Trim and store the transactions of a card."""
         cutoff = dt_util.utcnow() - timedelta(days=self.keep_days)

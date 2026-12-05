@@ -10,8 +10,9 @@ pytest.importorskip("homeassistant")
 
 pytest_plugins = ["pytest_homeassistant_custom_component"]
 
-from homeassistant.config_entries import ConfigEntryState
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 
 from custom_components.card_benefit import presets
 from custom_components.card_benefit.const import DOMAIN
@@ -46,6 +47,25 @@ async def _create_entry(hass: HomeAssistant):
     await hass.async_block_till_done()
     assert entry.state is ConfigEntryState.LOADED
     return entry
+
+
+def _entity_id(
+    hass: HomeAssistant, entry: ConfigEntry, platform: str, key: str
+) -> str:
+    """Return the entity id registered with a known unique id."""
+    registry = er.async_get(hass)
+    entity_id = registry.async_get_entity_id(
+        platform, DOMAIN, f"{entry.entry_id}_shinhan_0330_{key}"
+    )
+    assert entity_id is not None
+    return entity_id
+
+
+def _state(hass: HomeAssistant, entry: ConfigEntry, platform: str, key: str):
+    """Return the state registered with a known unique id."""
+    state = hass.states.get(_entity_id(hass, entry, platform, key))
+    assert state is not None
+    return state
 
 
 def _card_payload(**overrides):
@@ -123,30 +143,18 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     )
     await hass.async_block_till_done()
 
-    benefit = next(
-        state
-        for state in hass.states.async_all("sensor")
-        if state.entity_id.endswith("_this_month_benefit")
-    )
+    benefit = _state(hass, entry, "sensor", "month_benefit")
     # 서울아동병원 is a hospital, so it earns the Daily Plan 생활 5% rate
     # (8,700 × 5% = 435) rather than the Time Plan cafe rate.
     assert float(benefit.state) == 435
     assert benefit.attributes["limit"] == 50_000
     assert benefit.attributes["remaining"] == 49_565
 
-    previous = next(
-        state
-        for state in hass.states.async_all("sensor")
-        if state.entity_id.endswith("_previous_month_spend")
-    )
+    previous = _state(hass, entry, "sensor", "previous_month_spend")
     assert float(previous.state) == 900_000
     assert previous.attributes["tier_min_spend"] == 800_000
 
-    cafe = next(
-        state
-        for state in hass.states.async_all("sensor")
-        if state.entity_id.endswith("_cafe_spendable")
-    )
+    cafe = _state(hass, entry, "sensor", "time_plan_cafe_spendable")
     assert float(cafe.state) == 100_000
     assert cafe.attributes["remaining_daily"] == 1
 
@@ -182,12 +190,33 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
         return_response=True,
     )
     await hass.async_block_till_done()
-    benefit = next(
-        state
-        for state in hass.states.async_all("sensor")
-        if state.entity_id.endswith("_this_month_benefit")
-    )
+    benefit = _state(hass, entry, "sensor", "month_benefit")
     assert float(benefit.state) == 435
+
+    # A missed previous-month transaction can be typed into the number entity
+    # and is added to the detected previous-month spend.
+    number = _state(
+        hass, entry, "number", "previous_month_missing_spend"
+    )
+    assert float(number.state) == 0
+
+    await hass.services.async_call(
+        "number",
+        "set_value",
+        {"entity_id": number.entity_id, "value": 300_000},
+        blocking=True,
+    )
+    await hass.async_block_till_done()
+
+    assert float(
+        _state(
+            hass, entry, "number", "previous_month_missing_spend"
+        ).state
+    ) == 300_000
+    previous = _state(hass, entry, "sensor", "previous_month_spend")
+    assert float(previous.state) == 1_200_000
+    assert previous.attributes["tier_min_spend"] == 1_200_000
+    assert previous.attributes["assumed"] is False
 
 
 async def test_invalid_slug_and_duplicate(hass: HomeAssistant):

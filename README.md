@@ -101,16 +101,19 @@ HA Companion의 **마지막 알림(last_notification) 센서**로 카드 승인 
 
 카드마다 device가 생기고 다음 센서가 붙습니다.
 
-- `This month benefit` — 받은 할인 합 (월 단위 `total` + `last_reset`)
-- `This month benefit limit` / `This month benefit remaining`
-- `Benefit rate` — 한도 소진율 %
-- `Previous month spend` — 전월 실적(+`tier`, `qualified`, `reward`)
-- `Last transaction` — 마지막 가맹점(+금액/일시 속성)
-- `Unparsed messages` — 파싱 실패 수(+`last_error`, 템플릿 튜닝용)
-- `<서비스> remaining` — Time/Daily/Monthly/Movie 남은 한도
-  (+`used`, `limit`, `spendable`, `areas` 속성으로 영역별 상세)
-- 옵션: `<영역> spendable` — "이 영역에 얼마나 더 쓸 수 있나"
+- `이번 달 받은 혜택` — 받은 할인 합 (월 단위 `total` + `last_reset`)
+- `이번 달 혜택 한도` / `이번 달 남은 혜택`
+- `이번 달 혜택 소진율` — 한도 소진율 %
+- `전월 실적` — 전월 실적(+`tier`, `qualified`, `assumed`, `reward`)
+- `마지막 거래` — 마지막 가맹점(+금액/일시 속성)
+- `파싱 실패 알림` — 파싱 실패 수(+`last_error`, 템플릿 튜닝용)
+- `타임플랜 남은 한도 (최대 10% 적립)` — Time/Daily/Monthly/Movie
+  남은 한도 (+`used`, `limit`, `spendable`, `areas` 속성으로 영역별 상세)
+- `타임플랜 카페 10% 적립 남은 금액` — "이 영역에 얼마나 더 쓸 수 있나"
   (+`remaining_daily`, `remaining_monthly`, `per_txn_cap`, `used`, `discount`)
+- `전월 누락 실적` (number) — 전월 실적에 **더할** 누락 금액을 직접
+  입력합니다. 0으로 두면 자동 감지값만 쓰고, 입력하면 자동 40만원
+  가정은 해제됩니다.
 
 **"얼마나 더 쓸 수 있나"** 는 남은 한도(금액)와 `spendable`(정률 환산, 예: 카페
 잔여 3,000원 → 3만원)을 함께 제공합니다.

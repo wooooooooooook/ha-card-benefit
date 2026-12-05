@@ -18,6 +18,18 @@ from .models import CardProfile
 
 PARALLEL_UPDATES = 0
 
+SERVICE_LABELS: dict[str, str] = {
+    "time_plan": "타임플랜",
+    "daily_plan": "데일리플랜",
+    "monthly_plan": "먼슬리플랜",
+    "movie": "영화",
+}
+
+
+def _service_label(service_id: str, fallback: str | None = None) -> str:
+    """Return the Korean display name of a benefit service."""
+    return SERVICE_LABELS.get(service_id, fallback or service_id)
+
 
 def _device_info(entry_id: str, profile: CardProfile) -> DeviceInfo:
     """Return the device that owns the entities of a card."""
@@ -119,7 +131,7 @@ class MonthBenefitSensor(CardBenefitEntity):
             slug,
             profile,
             "month_benefit",
-            "This month benefit",
+            "이번 달 받은 혜택",
             unit="원",
             icon="mdi:credit-card-check",
             state_class=SensorStateClass.TOTAL,
@@ -165,7 +177,7 @@ class MonthLimitSensor(CardBenefitEntity):
             slug,
             profile,
             "month_benefit_limit",
-            "This month benefit limit",
+            "이번 달 혜택 한도",
             unit="원",
             icon="mdi:credit-card-settings",
         )
@@ -187,7 +199,7 @@ class MonthRemainingSensor(CardBenefitEntity):
             slug,
             profile,
             "month_benefit_remaining",
-            "This month benefit remaining",
+            "이번 달 남은 혜택",
             unit="원",
             icon="mdi:credit-card-clock",
         )
@@ -209,7 +221,7 @@ class BenefitRateSensor(CardBenefitEntity):
             slug,
             profile,
             "benefit_rate",
-            "Benefit rate",
+            "이번 달 혜택 소진율",
             unit="%",
             icon="mdi:percent",
         )
@@ -231,7 +243,7 @@ class PreviousMonthSensor(CardBenefitEntity):
             slug,
             profile,
             "previous_month_spend",
-            "Previous month spend",
+            "전월 실적",
             unit="원",
             icon="mdi:calendar-month",
         )
@@ -273,7 +285,7 @@ class LastTransactionSensor(CardBenefitEntity):
             slug,
             profile,
             "last_transaction",
-            "Last transaction",
+            "마지막 거래",
             icon="mdi:receipt-text",
         )
 
@@ -307,7 +319,7 @@ class UnparsedSensor(CardBenefitEntity):
             slug,
             profile,
             "unparsed_count",
-            "Unparsed messages",
+            "파싱 실패 알림",
             icon="mdi:alert-circle-outline",
         )
 
@@ -333,7 +345,18 @@ class ServiceRemainingSensor(CardBenefitEntity):
 
     def __init__(self, runtime, entry_id, slug, profile, service_id: str) -> None:
         service = profile.service(service_id)
-        name = f"{service.name} remaining" if service is not None else service_id
+        name = _service_label(
+            service_id, service.name if service is not None else None
+        )
+        rate = (
+            max((area.rate for area in service.areas), default=0.0)
+            if service is not None
+            else 0.0
+        )
+        if rate > 0:
+            name = f"{name} 남은 한도 (최대 {rate * 100:g}% 적립)"
+        else:
+            name = f"{name} 남은 한도"
         super().__init__(
             runtime,
             entry_id,
@@ -391,16 +414,24 @@ class AreaSpendableSensor(CardBenefitEntity):
     ) -> None:
         service = profile.service(service_id)
         area = service.area(area_id) if service is not None else None
-        # Entity names stay ASCII so the generated entity_id is stable; the
-        # Korean area name is exposed in the attributes instead.
-        label = area_id.replace("_", " ").title()
+        label = _service_label(
+            service_id, service.name if service is not None else None
+        )
+        if area is None:
+            name = f"{label} {area_id} 남은 금액"
+        elif area.fixed_amount is not None:
+            name = f"{label} {area.fixed_amount:,.0f}원 할인 남은 금액"
+        elif area.rate > 0:
+            name = f"{label} {area.name} {area.rate * 100:g}% 적립 남은 금액"
+        else:
+            name = f"{label} {area.name} 남은 금액"
         super().__init__(
             runtime,
             entry_id,
             slug,
             profile,
             f"{service_id}_{area_id}_spendable",
-            f"{label} spendable",
+            name,
             unit="원",
             icon="mdi:cash-multiple",
         )
