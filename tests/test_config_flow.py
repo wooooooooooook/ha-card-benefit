@@ -70,7 +70,12 @@ def _state(hass: HomeAssistant, entry: ConfigEntry, platform: str, key: str):
 
 
 async def _add_card(hass: HomeAssistant, entry: ConfigEntry, **overrides):
-    """Create one card subentry with the default advanced rules."""
+    """Create one card subentry with the default advanced rules.
+
+    Pass a pre-built ``advanced`` dictionary as an override to change the
+    tier or service rules for the test.
+    """
+    advanced = overrides.pop("advanced", presets.advanced_defaults())
     result = await hass.config_entries.subentries.async_init(
         (entry.entry_id, "card"), context={"source": "user"}
     )
@@ -81,7 +86,7 @@ async def _add_card(hass: HomeAssistant, entry: ConfigEntry, **overrides):
     assert result["step_id"] == "advanced"
     result = await hass.config_entries.subentries.async_configure(
         result["flow_id"],
-        {"advanced": json.dumps(presets.advanced_defaults())},
+        {"advanced": json.dumps(advanced)},
     )
     assert result["type"] == "create_entry"
     await hass.async_block_till_done()
@@ -532,6 +537,51 @@ async def test_websocket_overview(hass: HomeAssistant, hass_ws_client):
     assert suggestion["expected_discount"] == 65
     assert suggestion["exact"] is True
     assert "hospital" in suggestion["categories"]
+
+
+async def test_overview_benefit_limit_is_consumed_by_benefit(
+    hass: HomeAssistant, hass_ws_client
+):
+    """8,700 won spend consumes 435 won of a 15,000 won benefit limit."""
+    entry = await _create_entry(hass)
+    advanced = presets.advanced_defaults()
+    advanced["tiers"] = json.loads(json.dumps(presets.TIERS))
+    advanced["tiers"][2]["limits"]["daily_plan"] = 15_000
+    await _add_card(hass, entry, slug="shinhan_0330", advanced=advanced)
+    await hass.services.async_call(
+        DOMAIN,
+        "adjust_spend",
+        {"card": "shinhan_0330", "amount": 900_000, "month": "2026-11"},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        DOMAIN,
+        "parse_message",
+        {
+            "card": "shinhan_0330",
+            "message": SAMPLE_SHINHAN,
+            "posted_at": "2026-12-05T09:00:00+09:00",
+        },
+        blocking=True,
+        return_response=True,
+    )
+    await hass.async_block_till_done()
+
+    client = await hass_ws_client(hass)
+    await client.send_json({"id": 1, "type": "card_benefit/overview"})
+    response = await client.receive_json()
+
+    assert response["success"] is True
+    card = response["result"]["cards"][0]
+    daily = card["services"]["daily_plan"]
+    assert daily["limit"] == 15_000
+    assert daily["used"] == 435
+    assert daily["used_spend"] == 8_700
+    assert daily["discount"] == 435
+    assert daily["remaining"] == 14_565
+    living = daily["areas"]["living"]
+    assert living["discount"] == 435
+    assert living["used_spend"] == 8_700
 
 
 async def test_invalid_slug_and_duplicate(hass: HomeAssistant):
