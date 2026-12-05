@@ -169,6 +169,12 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     assert benefit.attributes["limit"] == 50_000
     assert benefit.attributes["remaining"] == 49_565
 
+    # The hospital already consumed 8,700 of the Daily Plan limit, but the
+    # manual correction input is a separate amount and stays at 0.
+    daily_usage = _state(hass, entry, "number", "usage_daily_plan")
+    assert float(daily_usage.state) == 0
+    assert daily_usage.attributes["detected_used"] == 8_700
+
     previous = _state(hass, entry, "sensor", "previous_month_spend")
     assert float(previous.state) == 900_000
     assert previous.attributes["tier_min_spend"] == 800_000
@@ -243,9 +249,7 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     assert device is not None
     assert card.subentry_id in device.config_entries_subentries[entry.entry_id]
 
-    # The actual used limit can be entered by hand. The value is the total
-    # including detected transactions, so setting it stores the difference as
-    # an offset and later transactions keep accumulating.
+    # Manual correction is an additional amount on top of detected usage.
     assert float(usage.state) == 0
     await hass.services.async_call(
         "number",
