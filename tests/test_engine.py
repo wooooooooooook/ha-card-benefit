@@ -281,6 +281,29 @@ def test_foreign_transactions_never_consume_limits():
     assert state.services["time_plan"].used == 0
 
 
+def test_foreign_amount_does_not_count_toward_previous_spend():
+    """A foreign amount is not a won amount, so it never raises the tier."""
+    profile = make_profile()
+
+    state = engine.evaluate(
+        profile,
+        [
+            previous_spend(500_000),
+            tx(
+                1_000,
+                at(20, 12, month=11),
+                "AMAZON.COM",
+                foreign=True,
+                currency="USD",
+                country="US",
+            ),
+        ],
+        NOW,
+    )
+
+    assert state.previous_month_spend == 500_000
+
+
 def test_physical_transit_uses_two_months_ago():
     """A physical transit card is billed with a two month delay."""
     profile = make_profile(transit_type="physical")

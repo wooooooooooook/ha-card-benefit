@@ -141,10 +141,13 @@ def parse_message(
         patterns.append(template)
     elif template_id in presets.TEMPLATES:
         # One card receives both domestic and foreign messages, so a preset
-        # card tries the foreign pattern as well.
-        patterns.append(presets.TEMPLATES[template_id]["pattern"])
+        # card tries the foreign patterns as well. A template can carry more
+        # than one layout (current and legacy).
+        patterns.extend(presets.template_patterns(template_id))
         if template_id == presets.TEMPLATE_SHINHAN:
-            patterns.append(presets.TEMPLATES[presets.TEMPLATE_SHINHAN_FOREIGN]["pattern"])
+            patterns.extend(
+                presets.template_patterns(presets.TEMPLATE_SHINHAN_FOREIGN)
+            )
     else:
         return ParsedMessage(raw=raw, matched=False, error="template_missing")
 
@@ -214,6 +217,7 @@ def parse_message(
         amount=amount,
         currency=_currency(data.get("currency")) if foreign else "KRW",
         foreign=foreign,
+        country=data.get("country"),
         cancelled="취소" in (data.get("action") or ""),
         installment_months=installment_months,
         kind=kind,

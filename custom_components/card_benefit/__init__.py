@@ -837,6 +837,7 @@ class CardBenefitRuntime(CardLookup):
             installment_months=parsed.installment_months,
             currency=parsed.currency,
             foreign=parsed.foreign,
+            country=parsed.country,
             cancelled=parsed.cancelled,
             is_cancellation=parsed.cancelled,
             cumulative=parsed.cumulative,

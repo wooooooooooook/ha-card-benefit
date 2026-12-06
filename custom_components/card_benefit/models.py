@@ -31,6 +31,7 @@ class ParsedMessage:
     amount: float = 0.0
     currency: str = "KRW"
     foreign: bool = False
+    country: str | None = None
     cancelled: bool = False
     installment_months: int | None = None
     kind: str | None = None
@@ -54,6 +55,7 @@ class ParsedMessage:
             "amount": self.amount,
             "currency": self.currency,
             "foreign": self.foreign,
+            "country": self.country,
             "cancelled": self.cancelled,
             "installment_months": self.installment_months,
             "kind": self.kind,
@@ -80,6 +82,7 @@ class Transaction:
     installment_months: int | None = None
     currency: str = "KRW"
     foreign: bool = False
+    country: str | None = None
     cancelled: bool = False
     is_cancellation: bool = False
     cumulative: float | None = None
@@ -116,6 +119,7 @@ class Transaction:
             "installment_months": self.installment_months,
             "currency": self.currency,
             "foreign": self.foreign,
+            "country": self.country,
             "cancelled": self.cancelled,
             "is_cancellation": self.is_cancellation,
             "cumulative": self.cumulative,
@@ -141,6 +145,7 @@ class Transaction:
             installment_months=data.get("installment_months"),
             currency=data.get("currency", "KRW"),
             foreign=bool(data.get("foreign")),
+            country=data.get("country"),
             cancelled=bool(data.get("cancelled")),
             is_cancellation=bool(data.get("is_cancellation")),
             cumulative=data.get("cumulative"),

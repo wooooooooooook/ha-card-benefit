@@ -27,6 +27,15 @@ SAMPLE_SHINHAN_CANCEL = (
 SAMPLE_SHINHAN_FOREIGN = (
     "[Web발신] 신한체크해외승인 홍*동(****) 12/05 13:23 12,205 엔 (JP)LAWSON ENT"
 )
+# Real overseas approval from the Shinhan app: the card reference follows the
+# brand, the dollar amount precedes the timestamp and the country code is
+# attached to the date.
+SAMPLE_SHINHAN_FOREIGN_USD = (
+    "신한(0330)해외승인 김*욱 20.88 달러       (LU)12/07 00:05 WWW.ALIEXP 누적619,176원"
+)
+SAMPLE_SHINHAN_FOREIGN_USD_CANCEL = (
+    "신한(0330)해외승인취소 김*욱 20.88 달러 (LU)12/07 00:05 WWW.ALIEXP 누적616,479원"
+)
 
 
 def card_data(**overrides):

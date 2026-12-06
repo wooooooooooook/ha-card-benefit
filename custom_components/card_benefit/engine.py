@@ -300,6 +300,9 @@ def previous_month_spend(
     Transactions excluded from the previous-month spend (taxes, utilities,
     insurance, ...) never count. With a physical transit card the transit
     spend of two months ago counts instead, because transit is billed late.
+    Foreign purchases are kept out as well: their amount is in the foreign
+    currency and this integration has no exchange rate to turn it into the won
+    the tier is measured in.
     """
     tz = tz or profile.timezone or now.tzinfo
     start, end = periods.previous_month_bounds(now, tz)
@@ -307,6 +310,8 @@ def previous_month_spend(
 
     for transaction in transactions:
         if not transaction.counts_discount or not transaction.counts_qualifying:
+            continue
+        if transaction.foreign:
             continue
         day = periods.local_date(transaction.occurred_at, tz)
         if not (start <= day <= end):

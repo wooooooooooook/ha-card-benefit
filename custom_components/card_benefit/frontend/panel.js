@@ -222,6 +222,14 @@ class CardBenefitPanel extends HTMLElement {
     return `${Number(value || 0).toLocaleString("ko-KR")}원`;
   }
 
+  _amount(tx) {
+    const amount = Number(tx?.amount || 0).toLocaleString("ko-KR", {
+      maximumFractionDigits: 2,
+    });
+    const currency = tx?.currency || "KRW";
+    return currency === "KRW" ? `${amount}원` : `${amount} ${escapeHtml(currency)}`;
+  }
+
   _signedWon(value) {
     const amount = Number(value || 0);
     return `${amount > 0 ? "+" : ""}${this._won(amount)}`;
@@ -435,8 +443,8 @@ class CardBenefitPanel extends HTMLElement {
           shared && last.card_slug
             ? `${this._cardName(last.card_slug)} · `
             : ""
-        }${escapeHtml(last.merchant || "-")} · ${this._won(
-          last.amount
+        }${escapeHtml(last.merchant || "-")} · ${this._amount(
+          last
         )} · ${escapeHtml(formatTime(last.occurred_at))}${
           last.benefit !== undefined
             ? ` · 혜택 ${this._won(last.benefit)}`
@@ -739,7 +747,7 @@ class CardBenefitPanel extends HTMLElement {
           <td>${escapeHtml(formatTime(tx.occurred_at))}</td>
           ${cardCell(tx)}
           <td>${escapeHtml(tx.merchant)}</td>
-          <td class="amount">${Number(tx.amount || 0).toLocaleString("ko-KR")}원</td>
+          <td class="amount">${this._amount(tx)}</td>
           <td class="amount">${this._won(tx.benefit_base)}</td>
           <td class="amount benefit">${this._won(tx.benefit)}</td>
           <td>${escapeHtml(categories) || "-"}</td>
@@ -923,7 +931,7 @@ class CardBenefitPanel extends HTMLElement {
         <h2>${escapeHtml(tx.merchant)}</h2>
         <div class="merchant">${shared ? `${escapeHtml(cardName)} · ` : ""}${escapeHtml(
           formatTime(tx.occurred_at)
-        )} · ${Number(tx.amount || 0).toLocaleString("ko-KR")}원 · 혜택 ${this._won(
+        )} · ${this._amount(tx)} · 혜택 ${this._won(
           tx.benefit
         )}</div>
         <div class="field"><span>채널</span><select id="channel">${channelOptions}</select></div>

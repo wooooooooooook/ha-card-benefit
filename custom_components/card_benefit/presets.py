@@ -33,15 +33,37 @@ _SHINHAN = (
 )
 
 _SHINHAN_FOREIGN = (
+    # Overseas approval of the current app/check card layout: the card
+    # reference sits right after the brand, the foreign amount comes before
+    # the timestamp and the country code is glued to the date.
+    # 신한(0330)해외승인 김*욱 20.88 달러 (LU)12/07 00:05 WWW.ALIEXP 누적619,176원
     r"^\s*(?:\[[^\]]*\]\s*)*"
-    r"신한(?P<card_kind>체크|카드)?\s*해외(?P<action>승인취소|승인)\s*"
+    r"신한(?P<card_kind>체크|카드)?\s*"
+    r"(?:\((?P<card_ref>\d{3,4}|\*{2,4})\)\s*)?"
+    r"해외(?P<action>승인취소|승인)\s*"
     r"(?P<holder>\S+?)\s*"
-    r"\((?P<card_ref>\d{4}|\*{2,4})\)\s*"
-    r"(?P<date>\d{1,2}/\d{1,2})\s*"
+    r"(?P<foreign_amount>[\d,.]+)\s*"
+    r"(?P<currency>엔|달러|유로|USD|JPY|EUR)\s*"
+    r"(?:\((?P<country>[A-Z]{2})\)\s*)?"
+    r"(?P<date>\d{1,2}\s*/\s*\d{1,2})\s*"
+    r"(?P<time>\d{1,2}:\d{2})\s*"
+    r"(?P<merchant>.+)$"
+)
+
+_SHINHAN_FOREIGN_LEGACY = (
+    # Older layout: the masked card reference follows the holder and the
+    # foreign amount follows the timestamp.
+    # [Web발신] 신한체크해외승인 홍*동(****) 12/05 13:23 12,205 엔 (JP)LAWSON ENT
+    r"^\s*(?:\[[^\]]*\]\s*)*"
+    r"신한(?P<card_kind>체크|카드)?\s*"
+    r"해외(?P<action>승인취소|승인)\s*"
+    r"(?P<holder>\S+?)\s*"
+    r"(?:\((?P<card_ref>\d{3,4}|\*{2,4})\)\s*)?"
+    r"(?P<date>\d{1,2}\s*/\s*\d{1,2})\s*"
     r"(?P<time>\d{1,2}:\d{2})\s*"
     r"(?P<foreign_amount>[\d,.]+)\s*"
     r"(?P<currency>엔|달러|유로|USD|JPY|EUR)\s*"
-    r"(?:\((?P<country>[A-Z]{2})\))?\s*"
+    r"(?:\((?P<country>[A-Z]{2})\)\s*)?"
     r"(?P<merchant>.+)$"
 )
 
@@ -58,7 +80,7 @@ _GENERIC = (
     r"(?P<merchant>.+)$"
 )
 
-TEMPLATES: dict[str, dict[str, str]] = {
+TEMPLATES: dict[str, dict[str, Any]] = {
     TEMPLATE_SHINHAN: {
         "name": "신한카드 (국내 승인/취소)",
         "pattern": _SHINHAN,
@@ -66,6 +88,7 @@ TEMPLATES: dict[str, dict[str, str]] = {
     TEMPLATE_SHINHAN_FOREIGN: {
         "name": "신한카드 (해외 승인)",
         "pattern": _SHINHAN_FOREIGN,
+        "extra_patterns": [_SHINHAN_FOREIGN_LEGACY],
     },
     TEMPLATE_GENERIC: {
         "name": "일반 카드 (직접 조정 필요)",
@@ -420,10 +443,27 @@ SHINHAN_DISCOUNT_PLAN_PLUS: dict[str, Any] = {
 
 
 def template_pattern(template_id: str | None) -> str | None:
-    """Return the regular expression of a preset template."""
+    """Return the primary regular expression of a preset template."""
     if not template_id:
         return None
     return TEMPLATES.get(template_id, {}).get("pattern")
+
+
+def template_patterns(template_id: str | None) -> list[str]:
+    """Return every regular expression of a preset template.
+
+    A card issuer can send the same kind of message in more than one layout,
+    so the preset keeps the current pattern first and older layouts in
+    ``extra_patterns``.
+    """
+    if not template_id:
+        return []
+    entry = TEMPLATES.get(template_id)
+    if not entry:
+        return []
+    patterns = [entry["pattern"]]
+    patterns.extend(entry.get("extra_patterns", ()))
+    return patterns
 
 
 def template_name(template_id: str) -> str:
