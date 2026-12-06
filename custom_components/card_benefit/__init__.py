@@ -867,7 +867,11 @@ class CardBenefitRuntime(CardLookup):
                 store.async_save()
 
     async def async_handle_notification(
-        self, message: str, *, title: str = "", post_time: str | None = None
+        self,
+        message: str,
+        *,
+        title: str = "",
+        post_time: str | int | float | datetime | None = None,
     ) -> bool:
         """Parse a notification and store the resulting transactions."""
         if not message:
@@ -876,7 +880,6 @@ class CardBenefitRuntime(CardLookup):
         value = fingerprint(post_time, title, message)
         if self.store.has_fingerprint(value):
             return False
-        self.store.add_fingerprint(value)
 
         posted_at = _parse_post_time(post_time)
         if posted_at is None:
@@ -891,6 +894,11 @@ class CardBenefitRuntime(CardLookup):
             handled = True
             await self._async_parse_and_store(slug, message, posted_at)
 
+        # The fingerprint is recorded only once the message has been handled.
+        # Recording it first would mark a notification as seen even when
+        # parsing raised, so the sender's retry would be skipped and the
+        # transaction would be lost for good.
+        self.store.add_fingerprint(value)
         self.store.async_save()
         return handled
 
