@@ -1453,6 +1453,11 @@ async def _ws_transactions(
     items: list[dict[str, Any]] = []
     for transaction in transactions:
         data = transaction.to_dict()
+        # A foreign charge is classified as overseas while it is evaluated, so
+        # the editor shows the same category the benefit used.
+        data["categories"] = list(
+            engine.effective_categories(profile, transaction)
+        )
         owner = profiles.get(transaction.card_slug, profile)
         data["card_name"] = owner.name
         benefit = benefits.get(transaction.id)

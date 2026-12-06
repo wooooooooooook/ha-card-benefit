@@ -207,9 +207,22 @@ def parse_message(
     if data.get("cumulative"):
         cumulative = _number(data["cumulative"])
 
-    resolved = categories.resolve(merchant, overrides)
-
     currency = _currency(data.get("currency")) if foreign else "KRW"
+    country = (data.get("country") or "").strip() or None
+
+    # A foreign approval is classified by the charge itself: the merchant
+    # dictionary rarely knows an overseas store, yet the overseas benefit area
+    # has to match it. A hand-made classification still wins.
+    resolved = categories.resolve(merchant, overrides)
+    resolved = categories.with_overseas(
+        resolved,
+        currency=currency,
+        country=country,
+        foreign=foreign,
+        merchant=merchant,
+        overrides=overrides,
+    )
+
     # A foreign amount is kept as it arrived and priced in won right here, so
     # the stored transaction carries the applied rate and never needs the
     # network when the rules are evaluated again.
@@ -226,7 +239,7 @@ def parse_message(
         exchange_rate=conversion.rate if conversion else None,
         exchange_rate_source=conversion.source if conversion else None,
         foreign=foreign,
-        country=data.get("country"),
+        country=country,
         cancelled="취소" in (data.get("action") or ""),
         installment_months=installment_months,
         kind=kind,

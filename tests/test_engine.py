@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 
 import pytest
 
-from custom_components.card_benefit import engine
-from tests.fixtures import KST, NOW, make_profile, tx
+from custom_components.card_benefit import engine, exchange, parser
+from custom_components.card_benefit.models import Transaction
+from tests.fixtures import (
+    KST,
+    NOW,
+    SAMPLE_SHINHAN_FOREIGN_USD,
+    make_profile,
+    tx,
+)
 
 
 def at(day: int, hour: int = 8, month: int = 12) -> datetime:
@@ -18,6 +25,32 @@ def at(day: int, hour: int = 8, month: int = 12) -> datetime:
 def previous_spend(amount: float = 900_000, merchant: str = "이마트") -> object:
     """Return a previous-month qualifying transaction."""
     return tx(amount, at(20, 12, month=11), merchant)
+
+
+def stored(message: str, posted_at: datetime) -> Transaction:
+    """Return the ledger row the runtime stores for a parsed message."""
+    parsed = parser.parse_message(
+        message,
+        template_id="shinhan",
+        posted_at=posted_at,
+        tz=KST,
+    )
+    assert parsed.ok
+    return Transaction(
+        id="stored-overseas",
+        occurred_at=parsed.occurred_at or posted_at,
+        amount=parsed.amount,
+        merchant=parsed.merchant or "",
+        card_slug="shinhan_0330",
+        kind=parsed.kind,
+        currency=parsed.currency,
+        foreign=parsed.foreign,
+        krw_amount=parsed.krw_amount,
+        exchange_rate=parsed.exchange_rate,
+        exchange_rate_source=parsed.exchange_rate_source,
+        country=parsed.country,
+        categories=parsed.categories,
+    )
 
 
 def test_assignment_suggestion_matches_manual_benefit_gap():
@@ -256,6 +289,92 @@ def test_cancellation_restores_limits():
     assert original.cancelled is True
     assert state.month_benefit == 0
     assert state.services["time_plan"].used == 0
+
+
+def test_overseas_approval_earns_the_overseas_area_benefit():
+    """The real AliExpress approval is classified overseas and earns 5%."""
+    profile = make_profile()
+    message_at = datetime(2026, 12, 7, 0, 10, tzinfo=KST)
+    row = stored(SAMPLE_SHINHAN_FOREIGN_USD, message_at)
+    now = datetime(2026, 12, 7, 1, 0, tzinfo=KST)
+
+    assert "overseas" in row.categories
+    state = engine.evaluate(profile, [previous_spend(), row], now)
+
+    # 20.88 USD at the fallback 1,400 won/USD is 29,232 won.
+    living = state.services["daily_plan"].areas["living"]
+    assert living.used_spend == 29_232
+    assert living.discount == 1_461
+    assert state.month_benefit == 1_461
+    area = next(
+        item for item in state.discounts if item["transaction_id"] == row.id
+    )
+    assert area["service"] == "daily_plan"
+    assert area["area"] == "living"
+
+
+def test_overseas_approval_uses_the_fetched_rate_for_the_benefit():
+    """A fetched rate prices the same approval at its real won value."""
+    exchange.set_table(
+        exchange.RateTable(
+            {"KRW": 1.0, "USD": 1_319.26}, datetime.now(UTC), "api"
+        )
+    )
+    profile = make_profile()
+    message_at = datetime(2026, 12, 7, 0, 10, tzinfo=KST)
+    row = stored(SAMPLE_SHINHAN_FOREIGN_USD, message_at)
+
+    assert row.krw_amount == 27_546
+    state = engine.evaluate(
+        profile, [previous_spend(), row], datetime(2026, 12, 7, 1, 0, tzinfo=KST)
+    )
+
+    assert state.services["daily_plan"].areas["living"].discount == 1_377
+
+
+def test_overseas_approval_stored_before_the_rule_still_earns_it():
+    """A ledger row saved without categories is still classified overseas."""
+    profile = make_profile()
+    # Stored before the automatic overseas classification existed.
+    row = tx(
+        20.88,
+        at(7, 0),
+        "WWW.ALIEXP",
+        foreign=True,
+        currency="USD",
+        country="LU",
+        categories=(),
+    )
+    now = datetime(2026, 12, 7, 1, 0, tzinfo=KST)
+
+    state = engine.evaluate(profile, [previous_spend(), row], now)
+
+    assert row.categories == ()
+    assert engine.effective_categories(profile, row) == ("overseas",)
+    assert state.services["daily_plan"].areas["living"].discount == 1_461
+
+
+def test_hand_classified_overseas_merchant_keeps_the_users_area():
+    """A category chosen in the panel wins over the automatic overseas one."""
+    profile = make_profile(
+        category_overrides={"online_shopping": ["WWW.ALIEXP"]}
+    )
+    row = tx(
+        20.88,
+        at(7, 8),
+        "WWW.ALIEXP",
+        foreign=True,
+        currency="USD",
+        country="LU",
+        categories=("online_shopping",),
+    )
+
+    state = engine.evaluate(profile, [previous_spend(), row], NOW)
+
+    assert engine.effective_categories(profile, row) == ("online_shopping",)
+    areas = state.services["daily_plan"].areas
+    assert areas["shopping"].discount == 2_923
+    assert areas["living"].discount == 0
 
 
 def test_foreign_transaction_uses_the_converted_won_amount():
