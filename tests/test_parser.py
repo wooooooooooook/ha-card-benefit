@@ -21,8 +21,10 @@ from tests.fixtures import (
 )
 
 
-def _parse(message: str, posted_at: datetime = NOW):
-    return parser.parse_message(message, posted_at=posted_at, tz=KST)
+def _parse(message: str, posted_at: datetime = NOW, **kwargs):
+    return parser.parse_message(
+        message, posted_at=posted_at, tz=KST, **kwargs
+    )
 
 
 def test_real_shinhan_sample():
@@ -148,6 +150,37 @@ def test_foreign_dollar_message_accepts_iso_currency_and_us_country():
     assert parsed.country == "US"
     assert parsed.merchant == "AMAZON.COM"
     assert parsed.cumulative == 619176
+
+
+def test_foreign_dollar_message_is_classified_as_overseas():
+    """A foreign approval earns the overseas category for an unknown store."""
+    parsed = _parse(
+        SAMPLE_SHINHAN_FOREIGN_USD,
+        posted_at=datetime(2026, 12, 7, 0, 10, tzinfo=KST),
+    )
+
+    assert parsed.ok
+    assert parsed.categories == ("overseas",)
+
+
+def test_domestic_message_is_not_classified_as_overseas():
+    """A won charge keeps its merchant category without overseas."""
+    parsed = _parse(SAMPLE_SHINHAN)
+
+    assert "overseas" not in parsed.categories
+    assert "hospital" in parsed.categories
+
+
+def test_hand_classified_merchant_is_not_forced_to_overseas():
+    """A merchant classified in the panel keeps that category."""
+    parsed = _parse(
+        SAMPLE_SHINHAN_FOREIGN_USD,
+        posted_at=datetime(2026, 12, 7, 0, 10, tzinfo=KST),
+        overrides={"cafe": ["WWW.ALIEXP"]},
+    )
+
+    assert parsed.ok
+    assert parsed.categories == ("cafe",)
 
 
 def test_foreign_dollar_cancellation_message():

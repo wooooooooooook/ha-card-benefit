@@ -10,6 +10,10 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 
+# The category an overseas benefit area listens to. It is not derived from the
+# merchant name: a foreign approval is classified by the charge itself.
+OVERSEAS = "overseas"
+
 DEFAULT_KEYWORDS: dict[str, tuple[str, ...]] = {
     "cafe": (
         "스타벅스",
@@ -237,6 +241,75 @@ def keywords_for(
     if overrides:
         keywords.extend(overrides.get(category, ()))
     return tuple(dict.fromkeys(keywords))
+
+
+def is_overseas(
+    currency: str | None,
+    country: str | None = None,
+    *,
+    foreign: bool = False,
+) -> bool:
+    """Return True when a charge was approved abroad.
+
+    A card issuer reports an overseas approval either as a foreign amount or
+    with a country code; both are kept on the transaction. ``foreign`` covers a
+    message the parser already recognised as an overseas approval.
+    """
+    if foreign:
+        return True
+    code = str(currency or "").strip().upper()
+    if code and code != "KRW":
+        return True
+    return bool(str(country or "").strip())
+
+
+def manually_classified(
+    merchant: str | None,
+    overrides: Mapping[str, Iterable[str]] | None = None,
+) -> bool:
+    """Return True when the user mapped this merchant to a category by hand.
+
+    A merchant classified in the panel (or through a configured category
+    override) keeps the chosen category, so the automatic ``overseas``
+    classification never overrides an explicit decision.
+    """
+    if not merchant or not overrides:
+        return False
+
+    name = merchant.casefold()
+    for category, keywords in overrides.items():
+        if category == OVERSEAS:
+            continue
+        for keyword in keywords or ():
+            folded = str(keyword).casefold().strip()
+            if folded and folded in name:
+                return True
+    return False
+
+
+def with_overseas(
+    values: Iterable[str],
+    *,
+    currency: str | None = None,
+    country: str | None = None,
+    foreign: bool = False,
+    merchant: str | None = None,
+    overrides: Mapping[str, Iterable[str]] | None = None,
+) -> tuple[str, ...]:
+    """Return the categories of a charge, adding ``overseas`` when it is foreign.
+
+    Merchant keywords alone cannot recognise every overseas store, so a foreign
+    approval earns the overseas area through its currency or country code. A
+    merchant the user classified by hand is left alone.
+    """
+    resolved = tuple(dict.fromkeys(values))
+    if OVERSEAS in resolved:
+        return resolved
+    if not is_overseas(currency, country, foreign=foreign):
+        return resolved
+    if manually_classified(merchant, overrides):
+        return resolved
+    return (OVERSEAS, *resolved)
 
 
 def resolve(

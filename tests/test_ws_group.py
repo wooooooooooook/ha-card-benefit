@@ -220,6 +220,41 @@ def test_transactions_websocket_lists_group_rows_with_card_and_benefit():
     assert other["benefit_base"] == 8_700
 
 
+def test_transactions_websocket_shows_the_overseas_category_of_a_stored_row():
+    """The editor shows the overseas category the benefit was computed with."""
+    profiles = {"solo": make_profile(slug="solo", name="단독 카드", group="")}
+    ledgers = {
+        "solo": [
+            Transaction(
+                id="ali-1",
+                occurred_at=at(7, 0),
+                amount=20.88,
+                merchant="WWW.ALIEXP",
+                card_slug="solo",
+                currency="USD",
+                foreign=True,
+                country="LU",
+                categories=(),
+                raw="",
+            )
+        ],
+    }
+    state = engine.evaluate(profiles["solo"], ledgers["solo"], NOW)
+    runtime = Runtime(profiles, {"solo": state}, ledgers)
+    entry = SimpleNamespace(entry_id="entry_1", runtime_data=runtime)
+    hass = SimpleNamespace(
+        config_entries=SimpleNamespace(async_entries=lambda domain: [entry])
+    )
+    connection = Connection()
+
+    asyncio.run(_ws_transactions(hass, connection, {"id": 5, "card": "solo"}))
+
+    row = connection.results[0][1]["transactions"][0]
+    assert row["categories"] == ["overseas"]
+    assert row["benefit"] == 1_461
+    assert row["benefit_area"] == "living"
+
+
 def test_transactions_websocket_keeps_a_single_card_unchanged():
     """A card without a group still sees only its own ledger."""
     profiles = {"solo": make_profile(slug="solo", name="단독 카드", group="")}

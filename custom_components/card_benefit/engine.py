@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, tzinfo
 from typing import Any
 
-from . import periods
+from . import categories, periods
 from .models import Area, CardProfile, Service, Transaction, Tier
 
 CANCEL_WINDOW_DAYS = 7
@@ -229,7 +229,30 @@ def link_cancellations(
     return items
 
 
-def _exclusion_matches(rule: dict[str, Any], transaction: Transaction) -> bool:
+def effective_categories(
+    profile: CardProfile, transaction: Transaction
+) -> tuple[str, ...]:
+    """Return the categories a transaction is evaluated with.
+
+    A foreign approval is classified as ``overseas`` even when the merchant
+    dictionary does not know the store, so a ledger row stored before that rule
+    existed still earns the overseas area. The stored categories are left
+    untouched: a merchant the user classified by hand keeps that choice and the
+    next recompute reads the same ledger row again.
+    """
+    return categories.with_overseas(
+        transaction.categories,
+        currency=transaction.currency,
+        country=transaction.country,
+        foreign=transaction.foreign,
+        merchant=transaction.merchant,
+        overrides=profile.category_overrides,
+    )
+
+
+def _exclusion_matches(
+    rule: dict[str, Any], transaction: Transaction, values: tuple[str, ...]
+) -> bool:
     """Return True when a transaction matches an exclusion rule."""
     tags = {str(tag).casefold() for tag in rule.get("tags", ())}
     if tags and transaction.tags & tags:
@@ -244,15 +267,16 @@ def _exclusion_matches(rule: dict[str, Any], transaction: Transaction) -> bool:
         return True
 
     rule_categories = rule.get("categories") or ()
-    return bool(rule_categories and set(rule_categories) & set(transaction.categories))
+    return bool(rule_categories and set(rule_categories) & set(values))
 
 
 def exclusion_for(
     profile: CardProfile, transaction: Transaction
 ) -> dict[str, Any] | None:
     """Return the first exclusion rule matched by the transaction."""
+    values = effective_categories(profile, transaction)
     for rule in profile.exclusions:
-        if _exclusion_matches(rule, transaction):
+        if _exclusion_matches(rule, transaction, values):
             return rule
     return None
 
@@ -281,10 +305,11 @@ def _match_area(
     """
     best: tuple[Service, Area] | None = None
     channel = transaction.channel
+    values = effective_categories(profile, transaction)
 
     for service in profile.services:
         for area in service.areas:
-            if area.categories and not (area.categories & set(transaction.categories)):
+            if area.categories and not (area.categories & set(values)):
                 continue
             if area.channels and channel not in area.channels:
                 continue
