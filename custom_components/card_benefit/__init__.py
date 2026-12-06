@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from collections.abc import Callable, Iterable
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -120,6 +120,31 @@ TEST_TEMPLATE_SCHEMA = vol.Schema(
         vol.Optional("template"): cv.string,
     }
 )
+
+
+def _parse_post_time(value: Any) -> datetime | None:
+    """Return the notification time as a datetime.
+
+    The Companion app reports ``post_time`` as an epoch in milliseconds, while
+    a service call or a restored sensor may carry an ISO string. Handing a
+    number to a string parser raises and the notification is lost, so both
+    shapes are accepted here.
+    """
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+        if seconds > 10_000_000_000:  # milliseconds, not seconds
+            seconds /= 1000
+        try:
+            return datetime.fromtimestamp(seconds, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str):
+        return dt_util.parse_datetime(value)
+    return None
 
 
 def _transaction_id(
@@ -842,7 +867,11 @@ class CardBenefitRuntime(CardLookup):
                 store.async_save()
 
     async def async_handle_notification(
-        self, message: str, *, title: str = "", post_time: str | None = None
+        self,
+        message: str,
+        *,
+        title: str = "",
+        post_time: str | int | float | datetime | None = None,
     ) -> bool:
         """Parse a notification and store the resulting transactions."""
         if not message:
@@ -851,9 +880,8 @@ class CardBenefitRuntime(CardLookup):
         value = fingerprint(post_time, title, message)
         if self.store.has_fingerprint(value):
             return False
-        self.store.add_fingerprint(value)
 
-        posted_at = dt_util.parse_datetime(post_time) if post_time else None
+        posted_at = _parse_post_time(post_time)
         if posted_at is None:
             posted_at = dt_util.utcnow()
         # A timestamp without an offset is card local time; the parser
@@ -866,6 +894,11 @@ class CardBenefitRuntime(CardLookup):
             handled = True
             await self._async_parse_and_store(slug, message, posted_at)
 
+        # The fingerprint is recorded only once the message has been handled.
+        # Recording it first would mark a notification as seen even when
+        # parsing raised, so the sender's retry would be skipped and the
+        # transaction would be lost for good.
+        self.store.add_fingerprint(value)
         self.store.async_save()
         return handled
 
