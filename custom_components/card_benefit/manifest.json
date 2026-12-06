@@ -9,6 +9,6 @@
   "issue_tracker": "https://github.com/wooooooooooook/ha-card-benefit/issues",
   "quality_scale": "bronze",
   "requirements": [],
-  "version": "0.5.10",
+  "version": "0.6.0",
   "after_dependencies": ["mobile_app"]
 }

@@ -14,6 +14,8 @@ from tests.fixtures import (
     SAMPLE_SHINHAN,
     SAMPLE_SHINHAN_CANCEL,
     SAMPLE_SHINHAN_FOREIGN,
+    SAMPLE_SHINHAN_FOREIGN_USD,
+    SAMPLE_SHINHAN_FOREIGN_USD_CANCEL,
     SAMPLE_SHINHAN_OLD,
     SAMPLE_SHINHAN_TYPO,
 )
@@ -102,7 +104,66 @@ def test_foreign_message():
     assert parsed.foreign is True
     assert parsed.currency == "JPY"
     assert parsed.amount == 12205
+    assert parsed.krw_amount == round(12205 * 9.30)
+    assert parsed.exchange_rate == 9.30
+    assert parsed.exchange_rate_source == "fallback"
+    assert parsed.country == "JP"
     assert parsed.merchant == "LAWSON ENT"
+
+
+def test_foreign_dollar_message_from_the_app():
+    """The current overseas layout (USD, country glued to the date) parses."""
+    parsed = _parse(
+        SAMPLE_SHINHAN_FOREIGN_USD,
+        posted_at=datetime(2026, 12, 7, 0, 10, tzinfo=KST),
+    )
+
+    assert parsed.ok
+    assert parsed.foreign is True
+    assert parsed.card_ref == "0330"
+    assert parsed.amount == 20.88
+    assert parsed.currency == "USD"
+    # 20.88 USD at the fallback 1,400 won/USD.
+    assert parsed.krw_amount == 29_232
+    assert parsed.exchange_rate == 1400.0
+    assert parsed.exchange_rate_source == "fallback"
+    assert parsed.country == "LU"
+    assert parsed.kind == "해외"
+    assert parsed.merchant == "WWW.ALIEXP"
+    assert parsed.cumulative == 619176
+    assert parsed.cancelled is False
+    assert parsed.occurred_at == datetime(2026, 12, 7, 0, 5, tzinfo=KST)
+
+
+def test_foreign_dollar_message_accepts_iso_currency_and_us_country():
+    """An overseas layout with ``USD`` and ``(US)`` parses the same way."""
+    parsed = _parse(
+        "신한카드(0330)해외승인 김*욱 20.88 USD (US)12/07 00:05 AMAZON.COM 누적619,176원",
+        posted_at=datetime(2026, 12, 7, 0, 10, tzinfo=KST),
+    )
+
+    assert parsed.ok
+    assert parsed.amount == 20.88
+    assert parsed.currency == "USD"
+    assert parsed.country == "US"
+    assert parsed.merchant == "AMAZON.COM"
+    assert parsed.cumulative == 619176
+
+
+def test_foreign_dollar_cancellation_message():
+    """The overseas cancellation layout keeps its flag and foreign amount."""
+    parsed = _parse(
+        SAMPLE_SHINHAN_FOREIGN_USD_CANCEL,
+        posted_at=datetime(2026, 12, 7, 0, 10, tzinfo=KST),
+    )
+
+    assert parsed.ok
+    assert parsed.foreign is True
+    assert parsed.cancelled is True
+    assert parsed.amount == 20.88
+    assert parsed.currency == "USD"
+    assert parsed.krw_amount == 29_232
+    assert parsed.cumulative == 616479
 
 
 def test_unrelated_message_does_not_match():

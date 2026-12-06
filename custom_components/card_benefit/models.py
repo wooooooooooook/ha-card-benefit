@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, tzinfo
 from typing import Any
 
+from . import exchange
+
 CHANNEL_OFFLINE = "offline"
 CHANNEL_APP = "app"
 CHANNEL_SMART_ORDER = "smart_order"
@@ -30,7 +32,12 @@ class ParsedMessage:
     card_ref: str | None = None
     amount: float = 0.0
     currency: str = "KRW"
+    # Won value of a foreign amount and the rate it was computed with.
+    krw_amount: float | None = None
+    exchange_rate: float | None = None
+    exchange_rate_source: str | None = None
     foreign: bool = False
+    country: str | None = None
     cancelled: bool = False
     installment_months: int | None = None
     kind: str | None = None
@@ -53,7 +60,11 @@ class ParsedMessage:
             "card_ref": self.card_ref,
             "amount": self.amount,
             "currency": self.currency,
+            "krw_amount": self.krw_amount,
+            "exchange_rate": self.exchange_rate,
+            "exchange_rate_source": self.exchange_rate_source,
             "foreign": self.foreign,
+            "country": self.country,
             "cancelled": self.cancelled,
             "installment_months": self.installment_months,
             "kind": self.kind,
@@ -80,6 +91,12 @@ class Transaction:
     installment_months: int | None = None
     currency: str = "KRW"
     foreign: bool = False
+    # For a foreign charge: the won equivalent, the rate used (won per unit)
+    # and where that rate came from ("api", "fallback", ...).
+    krw_amount: float | None = None
+    exchange_rate: float | None = None
+    exchange_rate_source: str | None = None
+    country: str | None = None
     cancelled: bool = False
     is_cancellation: bool = False
     cumulative: float | None = None
@@ -102,6 +119,20 @@ class Transaction:
         """Return False when the transaction was cancelled or refunded."""
         return not self.cancelled and not self.is_cancellation
 
+    @property
+    def won_amount(self) -> float | None:
+        """Return the amount in won, converting a foreign charge.
+
+        A transaction stored before the rate feature has no ``krw_amount``;
+        it is valued with the current cached rate instead of being dropped.
+        A currency no rate table knows returns None.
+        """
+        if not self.foreign:
+            return self.amount
+        if self.krw_amount is not None:
+            return self.krw_amount
+        return exchange.convert(self.amount, self.currency).krw_amount
+
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON serialisable representation."""
         return {
@@ -116,6 +147,10 @@ class Transaction:
             "installment_months": self.installment_months,
             "currency": self.currency,
             "foreign": self.foreign,
+            "krw_amount": self.krw_amount,
+            "exchange_rate": self.exchange_rate,
+            "exchange_rate_source": self.exchange_rate_source,
+            "country": self.country,
             "cancelled": self.cancelled,
             "is_cancellation": self.is_cancellation,
             "cumulative": self.cumulative,
@@ -141,6 +176,10 @@ class Transaction:
             installment_months=data.get("installment_months"),
             currency=data.get("currency", "KRW"),
             foreign=bool(data.get("foreign")),
+            krw_amount=data.get("krw_amount"),
+            exchange_rate=data.get("exchange_rate"),
+            exchange_rate_source=data.get("exchange_rate_source"),
+            country=data.get("country"),
             cancelled=bool(data.get("cancelled")),
             is_cancellation=bool(data.get("is_cancellation")),
             cumulative=data.get("cumulative"),

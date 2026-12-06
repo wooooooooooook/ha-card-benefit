@@ -78,6 +78,44 @@ def test_group_label_names_the_group_and_its_cards():
     assert solo == "단독 (solo)"
 
 
+def test_foreign_amount_shows_the_converted_won_value():
+    """A foreign row keeps its own amount and adds the won equivalent."""
+    context = _context()
+    context.eval("globalThis.stub = { _won: (v) => `${Number(v || 0)}원` };")
+    value = context.eval(
+        "CardBenefitPanel.prototype._amount.call(stub,"
+        " { amount: 20.88, currency: 'USD', krw_amount: 29232 })"
+    )
+    assert "20.88 USD" in value
+    assert "≈29232원" in value
+
+    won = context.eval(
+        "CardBenefitPanel.prototype._amount.call(stub,"
+        " { amount: 8700, currency: 'KRW' })"
+    )
+    assert won == "8700원"
+
+
+def test_foreign_editor_shows_the_applied_rate():
+    """The detail view explains which rate produced the won amount."""
+    context = _context()
+    context.eval("globalThis.stub = { _won: (v) => `${Number(v || 0)}원` };")
+    note = context.eval(
+        "CardBenefitPanel.prototype._exchangeNote.call(stub,"
+        " { amount: 20.88, currency: 'USD', exchange_rate: 1400, krw_amount: 29232 })"
+    )
+    assert "적용 환율 1 USD = 1400원" in note
+    assert "원화 환산 29232원" in note
+
+    assert (
+        context.eval(
+            "CardBenefitPanel.prototype._exchangeNote.call(stub,"
+            " { amount: 8700, currency: 'KRW' })"
+        )
+        == ""
+    )
+
+
 def test_host_can_shrink_inside_the_home_assistant_layout():
     """Every tab host needs min-width: 0 or the table widens the app shell."""
     source = PANEL.read_text(encoding="utf-8")

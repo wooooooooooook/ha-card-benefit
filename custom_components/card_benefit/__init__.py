@@ -29,10 +29,20 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.event import (
     async_track_state_change_event,
     async_track_time_change,
+    async_track_time_interval,
 )
 from homeassistant.util import dt as dt_util
 
-from . import builder, categories, engine, parser, periods, presets, ui_data
+from . import (
+    builder,
+    categories,
+    engine,
+    exchange,
+    parser,
+    periods,
+    presets,
+    ui_data,
+)
 from .const import (
     CONF_DETAILED_SENSORS,
     CONF_DETECT_KEYWORDS,
@@ -229,6 +239,20 @@ class CardBenefitRuntime(CardLookup):
         self._unsubs.append(
             async_track_time_change(
                 self.hass, self._async_midnight, hour=0, minute=0, second=30
+            )
+        )
+
+        # Exchange rates are optional: they are fetched in the background so a
+        # slow or offline provider never delays setting up the entry.
+        create_task = getattr(self.hass, "async_create_task", None)
+        if callable(create_task):
+            create_task(self._async_refresh_exchange_rates())
+        self._unsubs.append(
+            async_track_time_interval(
+                self.hass,
+                self._async_refresh_exchange_rates,
+                exchange.REFRESH_INTERVAL,
+                name=f"{DOMAIN}_exchange_rates",
             )
         )
 
@@ -766,6 +790,57 @@ class CardBenefitRuntime(CardLookup):
         self.async_recompute()
         self.store.async_save()
 
+    async def _async_refresh_exchange_rates(self, now: datetime | None = None) -> None:
+        """Refresh the cached rates and reprice what used the fallback.
+
+        A transaction parsed before any rate was fetched was priced with the
+        built-in fallback. Once a real table is in use it is replaced, since
+        the stored rate is what the limits and the previous-month spend use.
+        Rates that already came from the API are left alone: a later refresh
+        must not change how a past transaction was valued.
+        """
+        try:
+            await exchange.async_refresh(self.hass)
+        except Exception:  # noqa: BLE001 - rates are optional, never fatal
+            _LOGGER.debug("Exchange rate refresh failed", exc_info=True)
+        if exchange.current_table().source == exchange.SOURCE_FALLBACK:
+            # No fetched table has ever arrived; the fallback price stands.
+            return
+
+        touched: set[CardBenefitStore] = set()
+        for slug in self.profiles:
+            store = self.store_for(slug)
+            transactions = store.transactions(slug)
+            changed = False
+            for transaction in transactions:
+                if not transaction.foreign:
+                    continue
+                if transaction.exchange_rate_source not in (
+                    None,
+                    exchange.SOURCE_FALLBACK,
+                ):
+                    continue
+                conversion = exchange.convert(transaction.amount, transaction.currency)
+                if conversion.krw_amount is None:
+                    continue
+                if (
+                    transaction.krw_amount == conversion.krw_amount
+                    and transaction.exchange_rate == conversion.rate
+                ):
+                    continue
+                transaction.krw_amount = conversion.krw_amount
+                transaction.exchange_rate = conversion.rate
+                transaction.exchange_rate_source = conversion.source
+                changed = True
+            if changed:
+                store.set_transactions(slug, transactions)
+                touched.add(store)
+
+        if touched:
+            self.async_recompute()
+            for store in touched:
+                store.async_save()
+
     async def async_handle_notification(
         self, message: str, *, title: str = "", post_time: str | None = None
     ) -> bool:
@@ -837,6 +912,10 @@ class CardBenefitRuntime(CardLookup):
             installment_months=parsed.installment_months,
             currency=parsed.currency,
             foreign=parsed.foreign,
+            krw_amount=parsed.krw_amount,
+            exchange_rate=parsed.exchange_rate,
+            exchange_rate_source=parsed.exchange_rate_source,
+            country=parsed.country,
             cancelled=parsed.cancelled,
             is_cancellation=parsed.cancelled,
             cumulative=parsed.cumulative,

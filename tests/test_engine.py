@@ -258,27 +258,131 @@ def test_cancellation_restores_limits():
     assert state.services["time_plan"].used == 0
 
 
-def test_foreign_transactions_never_consume_limits():
-    """Foreign purchases are parsed but excluded from the limits."""
+def test_foreign_transaction_uses_the_converted_won_amount():
+    """A foreign approval earns its benefit in won, not in its own currency."""
+    profile = make_profile()
+    state = engine.evaluate(
+        profile,
+        [
+            previous_spend(),
+            # 20.88 USD at the fallback 1,400 won/USD is 29,232 won.
+            tx(
+                20.88,
+                at(2),
+                "스타벅스 강남",
+                foreign=True,
+                currency="USD",
+                country="LU",
+            ),
+        ],
+        NOW,
+    )
+
+    cafe = state.services["time_plan"].areas["cafe"]
+    assert cafe.used_spend == 29_232
+    # The cafe benefit is 10% of the first 10,000 won of the purchase.
+    assert state.month_benefit == 1_000
+    assert state.services["time_plan"].remaining == 10_000 - 1_000
+
+
+def test_foreign_transaction_stored_without_a_rate_is_valued_lazily():
+    """A ledger row saved before the rate feature is still converted."""
+    profile = make_profile()
+    legacy = tx(
+        12_205,
+        at(2),
+        "스타벅스 강남",
+        foreign=True,
+        currency="JPY",
+        country="JP",
+    )
+    assert legacy.krw_amount is None
+
+    state = engine.evaluate(profile, [previous_spend(), legacy], NOW)
+
+    assert legacy.won_amount == round(12_205 * 9.30)
+    assert state.services["time_plan"].areas["cafe"].used_spend == legacy.won_amount
+
+
+def test_foreign_currency_without_a_rate_is_skipped_not_guessed():
+    """A currency no rate table knows keeps its amount but earns nothing."""
     profile = make_profile()
     state = engine.evaluate(
         profile,
         [
             previous_spend(),
             tx(
-                20_000,
+                1_000,
                 at(2),
-                "LAWSON ENT",
+                "스타벅스 강남",
                 foreign=True,
-                currency="JPY",
-                tags={"jpy"},
+                currency="TRY",
             ),
         ],
         NOW,
     )
 
     assert state.month_benefit == 0
-    assert state.services["time_plan"].used == 0
+    assert state.services["time_plan"].areas["cafe"].used_spend == 0
+    assert "환율 미확인 (해외 거래)" in {
+        item["reason"] for item in state.skipped
+    }
+
+
+def test_foreign_cancellation_restores_the_converted_limit():
+    """An overseas cancellation matches its approval and frees the limit."""
+    profile = make_profile()
+    original = tx(
+        20.88,
+        at(2),
+        "스타벅스 강남",
+        foreign=True,
+        currency="USD",
+        country="LU",
+    )
+    state = engine.evaluate(profile, [previous_spend(), original], NOW)
+    assert state.month_benefit == 1_000
+
+    cancel = tx(
+        20.88,
+        at(2, 9),
+        "스타벅스 강남",
+        foreign=True,
+        currency="USD",
+        country="LU",
+        is_cancellation=True,
+    )
+    state = engine.evaluate(profile, [previous_spend(), original, cancel], NOW)
+
+    assert original.cancelled is True
+    assert state.month_benefit == 0
+    assert state.services["time_plan"].areas["cafe"].used_spend == 0
+
+
+def test_foreign_amount_counts_toward_previous_spend_in_won():
+    """A foreign amount enters the tier in won, not as its own number."""
+    profile = make_profile()
+
+    state = engine.evaluate(
+        profile,
+        [
+            previous_spend(500_000),
+            # 1,000 USD is 1,400,000 won at the fallback rate, so the combined
+            # previous-month spend reaches the 1,800,000 won tier.
+            tx(
+                1_000,
+                at(20, 12, month=11),
+                "AMAZON.COM",
+                foreign=True,
+                currency="USD",
+                country="US",
+            ),
+        ],
+        NOW,
+    )
+
+    assert state.previous_month_spend == 1_900_000
+    assert state.tier_min_spend == 1_800_000
 
 
 def test_physical_transit_uses_two_months_ago():

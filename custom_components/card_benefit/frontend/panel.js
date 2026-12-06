@@ -222,6 +222,29 @@ class CardBenefitPanel extends HTMLElement {
     return `${Number(value || 0).toLocaleString("ko-KR")}원`;
   }
 
+  _amount(tx) {
+    const amount = Number(tx?.amount || 0).toLocaleString("ko-KR", {
+      maximumFractionDigits: 2,
+    });
+    const currency = tx?.currency || "KRW";
+    if (currency === "KRW") return `${amount}원`;
+    const label = `${amount} ${escapeHtml(currency)}`;
+    const krw = Number(tx?.krw_amount || 0);
+    return krw > 0
+      ? `${label} <span class="approx">(≈${this._won(krw)})</span>`
+      : label;
+  }
+
+  _exchangeNote(tx) {
+    const currency = tx?.currency || "KRW";
+    const rate = Number(tx?.exchange_rate || 0);
+    if (currency === "KRW" || !(rate > 0)) return "";
+    const parts = [`적용 환율 1 ${escapeHtml(currency)} = ${this._won(rate)}`];
+    const krw = Number(tx?.krw_amount || 0);
+    if (krw > 0) parts.push(`원화 환산 ${this._won(krw)}`);
+    return `<div class="rate">${parts.join(" · ")}</div>`;
+  }
+
   _signedWon(value) {
     const amount = Number(value || 0);
     return `${amount > 0 ? "+" : ""}${this._won(amount)}`;
@@ -435,8 +458,8 @@ class CardBenefitPanel extends HTMLElement {
           shared && last.card_slug
             ? `${this._cardName(last.card_slug)} · `
             : ""
-        }${escapeHtml(last.merchant || "-")} · ${this._won(
-          last.amount
+        }${escapeHtml(last.merchant || "-")} · ${this._amount(
+          last
         )} · ${escapeHtml(formatTime(last.occurred_at))}${
           last.benefit !== undefined
             ? ` · 혜택 ${this._won(last.benefit)}`
@@ -560,6 +583,7 @@ class CardBenefitPanel extends HTMLElement {
         .last-card { margin-top: 20px; padding: 18px; border-radius: 12px; background: var(--card-background-color); border: 1px solid var(--divider-color); }
         .last-card h2 { font-size: 16px; font-weight: 500; margin: 0 0 6px; }
         .last-card p { margin: 0; color: var(--secondary-text-color); font-size: 13px; }
+        .approx { color: var(--secondary-text-color); }
         .empty { padding: 28px; border-radius: 12px; background: var(--card-background-color); color: var(--secondary-text-color); }
         .empty.small { padding: 8px 0; background: transparent; }
         @media (max-width: 760px) {
@@ -739,7 +763,7 @@ class CardBenefitPanel extends HTMLElement {
           <td>${escapeHtml(formatTime(tx.occurred_at))}</td>
           ${cardCell(tx)}
           <td>${escapeHtml(tx.merchant)}</td>
-          <td class="amount">${Number(tx.amount || 0).toLocaleString("ko-KR")}원</td>
+          <td class="amount">${this._amount(tx)}</td>
           <td class="amount">${this._won(tx.benefit_base)}</td>
           <td class="amount benefit">${this._won(tx.benefit)}</td>
           <td>${escapeHtml(categories) || "-"}</td>
@@ -793,6 +817,8 @@ class CardBenefitPanel extends HTMLElement {
         .editor { margin-top: 24px; padding: 20px; background: var(--card-background-color); border-radius: 8px; }
         .editor h2 { font-size: 18px; font-weight: 500; margin: 0 0 4px; }
         .editor .merchant { color: var(--secondary-text-color); margin-bottom: 16px; }
+        .editor .rate { color: var(--secondary-text-color); font-size: 13px; margin: -12px 0 16px; }
+        .approx { color: var(--secondary-text-color); font-size: 13px; }
         .field { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 12px 0; }
         .field > span { width: 80px; color: var(--secondary-text-color); font-size: 14px; }
         label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
@@ -923,9 +949,10 @@ class CardBenefitPanel extends HTMLElement {
         <h2>${escapeHtml(tx.merchant)}</h2>
         <div class="merchant">${shared ? `${escapeHtml(cardName)} · ` : ""}${escapeHtml(
           formatTime(tx.occurred_at)
-        )} · ${Number(tx.amount || 0).toLocaleString("ko-KR")}원 · 혜택 ${this._won(
+        )} · ${this._amount(tx)} · 혜택 ${this._won(
           tx.benefit
         )}</div>
+        ${this._exchangeNote(tx)}
         <div class="field"><span>채널</span><select id="channel">${channelOptions}</select></div>
         <div class="field"><span>태그</span>${flagInputs}</div>
         <div class="field"><span>카테고리</span>${categoryInputs}</div>

@@ -194,10 +194,23 @@ def link_cancellations(
 
     for cancel in cancellations:
         best: tuple[float, float, Transaction] | None = None
+        cancel_value = cancel.won_amount
+        if cancel_value is None:
+            continue
         for original in items:
             if original is cancel or original.cancelled or original.is_cancellation:
                 continue
-            if abs(original.amount - cancel.amount) > 1:
+            original_value = original.won_amount
+            if original_value is None:
+                continue
+            # Both sides are compared in won, so a foreign approval and its
+            # cancellation match even though the stored amount is not won.
+            # A foreign pair may have been priced a fraction apart, while won
+            # amounts must match to the won.
+            tolerance = 1.0
+            if original.foreign or cancel.foreign:
+                tolerance = max(1.0, original_value * 0.03)
+            if abs(original_value - cancel_value) > tolerance:
                 continue
             if abs((cancel.occurred_at - original.occurred_at).total_seconds()) > (
                 window_days * 86_400
@@ -250,9 +263,10 @@ def _skip_reason(transaction: Transaction) -> str | None:
         return "취소된 거래"
     if transaction.is_cancellation:
         return "취소 알림"
-    if transaction.foreign:
-        return "해외 거래 (한도 제외)"
-    if transaction.amount <= 0:
+    amount = transaction.won_amount
+    if amount is None:
+        return "환율 미확인 (해외 거래)"
+    if amount <= 0:
         return "금액 없음"
     return None
 
@@ -300,6 +314,8 @@ def previous_month_spend(
     Transactions excluded from the previous-month spend (taxes, utilities,
     insurance, ...) never count. With a physical transit card the transit
     spend of two months ago counts instead, because transit is billed late.
+    Foreign purchases count with their converted won amount: the tier is
+    measured in won, and the conversion rate is stored with the transaction.
     """
     tz = tz or profile.timezone or now.tzinfo
     start, end = periods.previous_month_bounds(now, tz)
@@ -307,6 +323,9 @@ def previous_month_spend(
 
     for transaction in transactions:
         if not transaction.counts_discount or not transaction.counts_qualifying:
+            continue
+        amount = transaction.won_amount
+        if amount is None:
             continue
         day = periods.local_date(transaction.occurred_at, tz)
         if not (start <= day <= end):
@@ -316,7 +335,7 @@ def previous_month_spend(
         rule = exclusion_for(profile, transaction)
         if rule is not None and rule.get("exclude_qualifying"):
             continue
-        total += transaction.amount
+        total += amount
 
     if profile.transit_type == "physical":
         today = periods.local_date(now, tz)
@@ -334,7 +353,9 @@ def previous_month_spend(
             rule = exclusion_for(profile, transaction)
             if rule is not None and rule.get("exclude_qualifying"):
                 continue
-            total += transaction.amount
+            amount = transaction.won_amount
+            if amount is not None:
+                total += amount
 
     return total
 
@@ -507,6 +528,10 @@ def evaluate(
             skipped.append({"id": transaction.id, "reason": reason})
             continue
 
+        # The whole evaluation works on the won amount: a foreign charge is
+        # only ever known in its own currency until it is converted.
+        spend = transaction.won_amount or 0.0
+
         rule = exclusion_for(profile, transaction)
         if rule is not None and rule.get("exclude_discount"):
             skipped.append(
@@ -534,7 +559,7 @@ def evaluate(
         state = area_states[(service.id, area.id)]
         day = local.date()
 
-        if area.min_amount is not None and transaction.amount < area.min_amount:
+        if area.min_amount is not None and spend < area.min_amount:
             skipped.append(
                 {
                     "id": transaction.id,
@@ -584,7 +609,7 @@ def evaluate(
             )
             continue
 
-        eligible = transaction.amount
+        eligible = spend
         if area.per_txn_cap is not None:
             eligible = min(eligible, area.per_txn_cap)
         base = eligible
@@ -624,7 +649,7 @@ def evaluate(
         if plan_day:
             plan_day_used.add(service.id)
 
-        state.used_spend += transaction.amount
+        state.used_spend += spend
         state.discount += discount
         if day == today:
             state.count_daily += 1
@@ -635,11 +660,12 @@ def evaluate(
                 "transaction_id": transaction.id,
                 "merchant": transaction.merchant,
                 "amount": transaction.amount,
+                "won_amount": spend,
                 "occurred_at": transaction.occurred_at.isoformat(),
                 "service": service.id,
                 "area": area.id,
                 "area_name": area.name,
-                "spent": transaction.amount,
+                "spent": spend,
                 "eligible": base,
                 "rate": rate,
                 "plan_day": plan_day,
