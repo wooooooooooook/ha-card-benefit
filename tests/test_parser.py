@@ -104,6 +104,9 @@ def test_foreign_message():
     assert parsed.foreign is True
     assert parsed.currency == "JPY"
     assert parsed.amount == 12205
+    assert parsed.krw_amount == round(12205 * 9.30)
+    assert parsed.exchange_rate == 9.30
+    assert parsed.exchange_rate_source == "fallback"
     assert parsed.country == "JP"
     assert parsed.merchant == "LAWSON ENT"
 
@@ -120,6 +123,10 @@ def test_foreign_dollar_message_from_the_app():
     assert parsed.card_ref == "0330"
     assert parsed.amount == 20.88
     assert parsed.currency == "USD"
+    # 20.88 USD at the fallback 1,400 won/USD.
+    assert parsed.krw_amount == 29_232
+    assert parsed.exchange_rate == 1400.0
+    assert parsed.exchange_rate_source == "fallback"
     assert parsed.country == "LU"
     assert parsed.kind == "해외"
     assert parsed.merchant == "WWW.ALIEXP"
@@ -155,6 +162,7 @@ def test_foreign_dollar_cancellation_message():
     assert parsed.cancelled is True
     assert parsed.amount == 20.88
     assert parsed.currency == "USD"
+    assert parsed.krw_amount == 29_232
     assert parsed.cumulative == 616479
 
 

@@ -8,7 +8,7 @@ from collections.abc import Iterable, Mapping
 from datetime import date, datetime, time, tzinfo
 from typing import Any
 
-from . import categories, presets
+from . import categories, exchange, presets
 from .models import ParsedMessage
 
 _WHITESPACE = re.compile(r"[ \t\u00a0\u200b]+")
@@ -209,13 +209,22 @@ def parse_message(
 
     resolved = categories.resolve(merchant, overrides)
 
+    currency = _currency(data.get("currency")) if foreign else "KRW"
+    # A foreign amount is kept as it arrived and priced in won right here, so
+    # the stored transaction carries the applied rate and never needs the
+    # network when the rules are evaluated again.
+    conversion = exchange.convert(amount, currency) if foreign else None
+
     return ParsedMessage(
         raw=raw,
         matched=True,
         brand=data.get("brand"),
         card_ref=data.get("card_ref"),
         amount=amount,
-        currency=_currency(data.get("currency")) if foreign else "KRW",
+        currency=currency,
+        krw_amount=conversion.krw_amount if conversion else None,
+        exchange_rate=conversion.rate if conversion else None,
+        exchange_rate_source=conversion.source if conversion else None,
         foreign=foreign,
         country=data.get("country"),
         cancelled="취소" in (data.get("action") or ""),
