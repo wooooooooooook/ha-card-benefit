@@ -279,6 +279,17 @@ def test_rules_tab_still_renders_its_sections():
     assert "서비스 · 영역 · 적용 조건" in html
 
 
+def test_card_tag_separates_cards_with_the_same_product_name():
+    """The last digits of the slug distinguish two cards of one product."""
+    context = _context()
+    _make_panel(context, _panel_data())
+    context.eval('globalThis.t = Object.create(CardBenefitPanel.prototype);')
+    assert context.eval('t._cardTag("shinhan_5704")') == "5704"
+    assert context.eval('t._cardTag("shinhan_0330")') == "0330"
+    assert context.eval('t._cardTag("solo")') == ""
+    assert context.eval('t._cardTag("")') == ""
+
+
 def test_filtering_and_month_labels_are_pure():
     """Search, the two filters and the month label work on the loaded rows."""
     context = _context()
@@ -329,7 +340,8 @@ def test_quote_and_preview_cards_explain_a_match_and_a_miss():
     assert "1000원" in plain
     assert "카페" in html and "10%" in html
     assert "남은 횟수 1회" in html
-    assert "서비스 남은 한도 12000원" in plain
+    assert "결제 후 남은 횟수 1회" in html
+    assert "결제 후 남은 한도 12000원" in plain
 
     context.eval("q._quoteResult = { eligible: false, discount: 0, reason: '영역 미매칭 또는 할인 제외' };")
     assert "영역 미매칭" in context.eval("q._quoteResultHtml()")
