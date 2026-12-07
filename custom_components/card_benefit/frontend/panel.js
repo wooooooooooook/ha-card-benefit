@@ -169,6 +169,14 @@ class CardBenefitPanel extends HTMLElement {
     return this._groups.find((group) => group.slug === leader) || null;
   }
 
+  _cardTag(slug) {
+    // Family cards often share one product name, so the last digits of the
+    // slug are shown next to it to say which physical card paid.
+    const parts = String(slug || "").split("_");
+    const tail = parts[parts.length - 1];
+    return /^\d{2,}$/.test(tail) ? tail : "";
+  }
+
   _cardName(slug) {
     for (const group of this._groups) {
       const member = (group.members || []).find((item) => item.slug === slug);
@@ -875,7 +883,13 @@ class CardBenefitPanel extends HTMLElement {
             shared
               ? `<td>${escapeHtml(
                   tx.card_name || this._cardName(tx.card_slug || this._card)
-                )}</td>`
+                )}${
+                  this._cardTag(tx.card_slug)
+                    ? ` <span class="muted">${escapeHtml(
+                        this._cardTag(tx.card_slug)
+                      )}</span>`
+                    : ""
+                }</td>`
               : ""
           }
           <td>${escapeHtml(tx.merchant)}</td>
@@ -1433,12 +1447,12 @@ class CardBenefitPanel extends HTMLElement {
   _renderAddModal() {
     const adding = this._adding;
     const cardOptions = this._cards
-      .map(
-        (card) =>
-          `<option value="${escapeHtml(card.slug)}"${
-            card.slug === adding.card ? " selected" : ""
-          }>${escapeHtml(card.name)}</option>`
-      )
+      .map((card) => {
+        const tag = this._cardTag(card.slug);
+        return `<option value="${escapeHtml(card.slug)}"${
+          card.slug === adding.card ? " selected" : ""
+        }>${escapeHtml(card.name)}${tag ? ` (${escapeHtml(tag)})` : ""}</option>`;
+      })
       .join("");
     const modeButtons = [
       ["paste", "알림 원문"],
@@ -1970,12 +1984,12 @@ class CardBenefitPanel extends HTMLElement {
       );
     }
     if (Number(quote.spendable || 0) > 0) {
-      parts.push(`이 영역 남은 금액 ${this._won(quote.spendable)}`);
+      parts.push(`결제 후 이 영역 사용 가능 ${this._won(quote.spendable)}`);
     }
     if (quote.count_remaining !== null && quote.count_remaining !== undefined) {
-      parts.push(`남은 횟수 ${quote.count_remaining}회`);
+      parts.push(`결제 후 남은 횟수 ${quote.count_remaining}회`);
     }
-    parts.push(`서비스 남은 한도 ${this._won(quote.remaining)}`);
+    parts.push(`결제 후 남은 한도 ${this._won(quote.remaining)}`);
     if (quote.plan_day) parts.push("플랜데이 2배 적용");
     return `<div class="quote-line"><strong>${this._won(
       quote.discount
