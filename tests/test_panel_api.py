@@ -1,0 +1,518 @@
+"""Panel API: manual entries, month view, delete and the ignored-notification log.
+
+The handlers are called directly with lightweight stand-ins for Home Assistant,
+like ``test_ws_group.py`` and ``test_cross_hub.py``.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from types import SimpleNamespace
+
+import pytest
+from homeassistant.exceptions import HomeAssistantError
+
+from custom_components.card_benefit import (
+    CardBenefitRuntime,
+    _ws_add_transaction,
+    _ws_clear_unparsed_logs,
+    _ws_parse_message,
+    _ws_preview_message,
+    _ws_quote,
+    _ws_remove_transaction,
+    _ws_transactions,
+    _ws_unparsed_logs,
+)
+from custom_components.card_benefit.const import DOMAIN
+from custom_components.card_benefit.registry import CardBenefitRegistry
+from custom_components.card_benefit.storage import CardBenefitStore
+from tests.fixtures import (
+    KST,
+    SAMPLE_SHINHAN,
+    card_data,
+)
+
+
+class Connection:
+    """Collect a panel response instead of sending it over a socket."""
+
+    def __init__(self) -> None:
+        self.results = []
+        self.errors = []
+
+    def send_result(self, msg_id, payload) -> None:
+        self.results.append((msg_id, payload))
+
+    def send_error(self, msg_id, code, message) -> None:
+        self.errors.append((msg_id, code, message))
+
+
+class Bus:
+    """Collect the fired events."""
+
+    def __init__(self) -> None:
+        self.events = []
+
+    def async_fire(self, event_type, data=None) -> None:
+        self.events.append((event_type, data))
+
+
+class Hass:
+    """The Home Assistant surface used by the runtime and the handlers."""
+
+    def __init__(self, entries) -> None:
+        self.data = {}
+        self.bus = Bus()
+        self._entries = list(entries)
+        self.config_entries = SimpleNamespace(
+            async_entries=lambda domain: self._entries
+        )
+
+
+def make_subentry(slug: str, name: str, group: str = ""):
+    """Return one card subentry."""
+    return SimpleNamespace(
+        subentry_type="card",
+        subentry_id=f"{slug}_subentry",
+        data=card_data(
+            slug=slug,
+            name=name,
+            group=group,
+            card_ref=slug.rsplit("_", 1)[-1],
+        ),
+    )
+
+
+async def setup_hub(*cards):
+    """Return a set-up hub whose entry holds the given (slug, name) cards."""
+    subentries = {}
+    for slug, name, *rest in cards:
+        group = rest[0] if rest else ""
+        subentry = make_subentry(slug, name, group)
+        subentries[subentry.subentry_id] = subentry
+    entry = SimpleNamespace(
+        entry_id="entry_1",
+        title="내 폰",
+        data={},
+        options={},
+        subentries=subentries,
+        runtime_data=None,
+    )
+    hass = Hass([entry])
+    registry = CardBenefitRegistry(hass)
+    hass.data.setdefault(DOMAIN, {})["registry"] = registry
+    runtime = CardBenefitRuntime(hass, entry, registry)
+    registry.async_register(runtime)
+    await runtime.async_setup()
+    entry.runtime_data = runtime
+    return hass, runtime
+
+
+def moment(day: int, hour: int = 12, month: int = 12) -> datetime:
+    """Return a KST datetime."""
+    return datetime(2026, month, day, hour, 0, tzinfo=KST)
+
+
+@pytest.mark.asyncio
+async def test_manual_transaction_is_stored_recalculated_and_learned():
+    """A typed-in purchase lands in the ledger and earns its benefit at once."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    slug = "shinhan_0330"
+
+    transaction = await runtime.async_add_manual_transaction(
+        slug,
+        amount=8_700,
+        merchant="스타벅스 강남",
+        occurred_at=moment(4, 10),
+        channel="smart_order",
+        category_ids=["cafe"],
+    )
+
+    ledger = runtime.ledger(slug)
+    assert [item.id for item in ledger] == [transaction.id]
+    assert transaction.manual is True
+    assert transaction.categories == ("cafe",)
+    assert "smart_order" in transaction.tags
+    # The 카페 area gives 10%, so the shared state is recomputed immediately.
+    assert runtime.state(slug).month_benefit == 870
+    # The chosen category is remembered for the merchant, like an edit.
+    assert "스타벅스 강남" in runtime.store.category_overrides(slug)["cafe"]
+    event_types = [event[0] for event in hass.bus.events]
+    assert "card_benefit_transaction" in event_types
+
+
+@pytest.mark.asyncio
+async def test_manual_transaction_without_categories_uses_the_merchant_dictionary():
+    """Leaving the category empty classifies the merchant automatically."""
+    _hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+
+    transaction = await runtime.async_add_manual_transaction(
+        "shinhan_0330", amount=10_000, merchant="이마트 여좌점"
+    )
+
+    assert transaction.categories == ("mart",)
+    assert transaction.tags == set()
+    assert runtime.state("shinhan_0330").month_benefit == 1_000
+
+
+@pytest.mark.asyncio
+async def test_manual_transaction_rejects_an_empty_merchant_or_amount():
+    """A typo must not create an empty row in the ledger."""
+    _hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+
+    with pytest.raises(HomeAssistantError):
+        await runtime.async_add_manual_transaction(
+            "shinhan_0330", amount=8_700, merchant="  "
+        )
+    with pytest.raises(HomeAssistantError):
+        await runtime.async_add_manual_transaction(
+            "shinhan_0330", amount=0, merchant="스타벅스"
+        )
+    with pytest.raises(HomeAssistantError):
+        await runtime.async_add_manual_transaction(
+            "unknown", amount=1_000, merchant="스타벅스"
+        )
+    assert runtime.ledger("shinhan_0330") == []
+
+
+@pytest.mark.asyncio
+async def test_add_transaction_websocket_returns_the_new_row():
+    """The panel adds a missing row over the WebSocket command."""
+    hass, _runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    connection = Connection()
+
+    await _ws_add_transaction(
+        hass,
+        connection,
+        {
+            "id": 1,
+            "card": "shinhan_0330",
+            "merchant": "스타벅스 역삼",
+            "amount": 4_000,
+            "at": "2026-12-04T11:00:00+09:00",
+            "channel": "smart_order",
+            "categories": ["cafe"],
+        },
+    )
+
+    assert connection.errors == []
+    payload = connection.results[0][1]
+    assert payload["added"] is True
+    assert payload["transaction"]["merchant"] == "스타벅스 역삼"
+    assert payload["transaction"]["tags"] == ["smart_order"]
+
+
+@pytest.mark.asyncio
+async def test_add_transaction_websocket_reports_a_rejected_row():
+    """An invalid row comes back as an error code the panel can show."""
+    hass, _runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    connection = Connection()
+
+    await _ws_add_transaction(
+        hass,
+        connection,
+        {
+            "id": 2,
+            "card": "shinhan_0330",
+            "merchant": "스타벅스",
+            "amount": 0,
+        },
+    )
+
+    assert connection.results == []
+    assert connection.errors[0][1] == "invalid_transaction"
+
+
+@pytest.mark.asyncio
+async def test_transactions_websocket_defaults_to_this_month_with_stats():
+    """The ledger view opens on the current month and counts what needs work."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    slug = "shinhan_0330"
+    await runtime.async_add_manual_transaction(
+        slug, amount=8_700, merchant="스타벅스 강남", occurred_at=moment(4, 10)
+    )
+    await runtime.async_add_manual_transaction(
+        slug,
+        amount=3_000,
+        merchant="동네분식",
+        occurred_at=moment(5, 13),
+        category_ids=[],
+    )
+    await runtime.async_add_manual_transaction(
+        slug, amount=9_000, merchant="이마트 여좌점", occurred_at=moment(15, 11, 11)
+    )
+
+    connection = Connection()
+    await _ws_transactions(hass, connection, {"id": 3, "card": slug})
+
+    payload = connection.results[0][1]
+    assert payload["month"] == "2026-12"
+    assert payload["months"] == ["2026-12", "2026-11"]
+    merchants = {row["merchant"] for row in payload["transactions"]}
+    assert merchants == {"스타벅스 강남", "동네분식"}
+    # The row without a category is counted for the 미분류 filter.
+    assert payload["stats"]["count"] == 2
+    assert payload["stats"]["uncategorized"] == 1
+
+    connection = Connection()
+    await _ws_transactions(
+        hass, connection, {"id": 4, "card": slug, "month": "2026-11"}
+    )
+    previous = connection.results[0][1]
+    assert [row["merchant"] for row in previous["transactions"]] == [
+        "이마트 여좌점"
+    ]
+    assert previous["stats"]["uncategorized"] == 0
+
+
+@pytest.mark.asyncio
+async def test_remove_transaction_websocket_deletes_and_recalculates():
+    """Deleting a wrong row takes it out of the benefit calculation."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    slug = "shinhan_0330"
+    transaction = await runtime.async_add_manual_transaction(
+        slug, amount=8_700, merchant="스타벅스 강남", occurred_at=moment(4, 10)
+    )
+    assert runtime.state(slug).month_benefit == 870
+
+    connection = Connection()
+    await _ws_remove_transaction(
+        hass,
+        connection,
+        {"id": 5, "card": slug, "transaction_id": transaction.id},
+    )
+
+    assert connection.results[0][1] == {"removed": True}
+    assert runtime.ledger(slug) == []
+    assert runtime.state(slug).month_benefit == 0
+
+    connection = Connection()
+    await _ws_remove_transaction(
+        hass, connection, {"id": 6, "card": slug, "transaction_id": transaction.id}
+    )
+    assert connection.errors[0][1] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_a_card_message_no_configured_card_owns_is_kept_in_the_log():
+    """An approval of another card is not lost when no card matches it."""
+    _hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+
+    handled = await runtime.async_handle_notification(
+        "KB국민카드 승인 12,000원 스타벅스",
+        title="KB국민카드",
+        post_time="2026-12-06T10:00:00+09:00",
+        package="com.samsung.android.messaging",
+    )
+
+    assert handled is False
+    assert runtime.no_match == 1
+    log = runtime.unparsed_logs()[0]
+    assert log["reason"] == "no_match"
+    assert log["card"] is None
+    assert log["raw"] == "KB국민카드 승인 12,000원 스타벅스"
+    assert log["package"] == "com.samsung.android.messaging"
+    assert log["posted_at"] == "2026-12-06T10:00:00+09:00"
+    # The buffer is saved with the hub's store, not only held in memory.
+    assert runtime.store.data["unparsed_logs"][0]["id"] == log["id"]
+
+
+@pytest.mark.asyncio
+async def test_an_unrelated_sms_does_not_fill_the_log():
+    """Ads and delivery notices arrive on the same sensor and are skipped."""
+    _hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+
+    handled = await runtime.async_handle_notification(
+        "택배가 문 앞에 도착했습니다",
+        post_time="2026-12-06T10:02:00+09:00",
+    )
+
+    assert handled is False
+    assert runtime.no_match == 0
+    assert runtime.unparsed_logs() == []
+
+
+@pytest.mark.asyncio
+async def test_a_card_notification_with_an_unreadable_layout_is_logged():
+    """A message from the card that no template reads is counted as unparsed."""
+    _hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+
+    handled = await runtime.async_handle_notification(
+        "신한카드(0330) 안내 메시지입니다",
+        title="신한카드",
+        post_time="2026-12-06T10:05:00+09:00",
+        package="com.shinhan.smartcaremgr",
+    )
+
+    assert handled is True
+    assert runtime.unparsed["shinhan_0330"] == 1
+    log = runtime.unparsed_logs()[0]
+    assert log["reason"] == "no_match"
+    assert log["card"] == "shinhan_0330"
+    assert "no_match" in runtime.last_errors["shinhan_0330"]
+
+
+@pytest.mark.asyncio
+async def test_a_preview_does_not_touch_the_ledger_or_the_failure_count():
+    """Checking a pasted message is read-only, even when it cannot be read."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    connection = Connection()
+
+    await _ws_parse_message(
+        hass,
+        connection,
+        {
+            "id": 7,
+            "card": "shinhan_0330",
+            "message": "신한카드(0330) 안내 메시지입니다",
+            "save": False,
+        },
+    )
+
+    assert connection.results[0][1]["saved"] is False
+    assert runtime.unparsed == {}
+    assert runtime.ledger("shinhan_0330") == []
+    assert runtime.unparsed_logs() == []
+
+
+@pytest.mark.asyncio
+async def test_preview_shows_the_parsed_row_and_its_expected_benefit():
+    """Pasting a real approval returns the merchant, amount and quote."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    connection = Connection()
+
+    await _ws_preview_message(
+        hass,
+        connection,
+        {
+            "id": 8,
+            "card": "shinhan_0330",
+            "message": SAMPLE_SHINHAN,
+            "posted_at": "2026-12-03T16:28:00+09:00",
+        },
+    )
+
+    payload = connection.results[0][1]
+    assert payload["ok"] is True
+    assert payload["parsed"]["merchant"] == "서울아동병원"
+    assert payload["parsed"]["amount"] == 8_700
+    assert payload["parsed"]["categories"] == ["hospital"]
+    assert payload["quote"]["discount"] == 435
+    assert payload["quote"]["area"] == "living"
+    # Nothing is stored until the user presses save.
+    assert runtime.ledger("shinhan_0330") == []
+
+
+@pytest.mark.asyncio
+async def test_pasting_a_known_message_adds_it_once():
+    """Saving the preview stores the row and a repeat is deduplicated."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    connection = Connection()
+
+    msg = {
+        "id": 9,
+        "card": "shinhan_0330",
+        "message": SAMPLE_SHINHAN,
+        "posted_at": "2026-12-03T16:28:00+09:00",
+        "save": True,
+    }
+    await _ws_parse_message(hass, connection, msg)
+    assert connection.results[0][1]["saved"] is True
+    assert len(runtime.ledger("shinhan_0330")) == 1
+    assert runtime.state("shinhan_0330").month_benefit == 435
+
+    await _ws_parse_message(hass, connection, {**msg, "id": 10})
+    assert len(runtime.ledger("shinhan_0330")) == 1
+
+
+@pytest.mark.asyncio
+async def test_quote_websocket_answers_before_paying():
+    """The calculator returns the area, the discount and the remaining limit."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    connection = Connection()
+
+    await _ws_quote(
+        hass,
+        connection,
+        {
+            "id": 11,
+            "card": "shinhan_0330",
+            "merchant": "스타벅스 강남",
+            "amount": 10_000,
+            "channel": "smart_order",
+            "at": "2026-12-07T10:00:00+09:00",
+        },
+    )
+
+    quote = connection.results[0][1]
+    assert quote["eligible"] is True
+    assert quote["area"] == "cafe"
+    assert quote["discount"] == 1_000
+    assert quote["remaining"] > 0
+    # A quote never writes to the ledger.
+    assert runtime.ledger("shinhan_0330") == []
+
+
+@pytest.mark.asyncio
+async def test_unparsed_logs_websocket_lists_newest_first_and_clears():
+    """The panel reads the log of its group and can empty it."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    await runtime.async_handle_notification(
+        "첫 번째 카드 승인 1,000원", post_time="2026-12-06T09:00:00+09:00"
+    )
+    await runtime.async_handle_notification(
+        "두 번째 카드 승인 2,000원", post_time="2026-12-06T11:00:00+09:00"
+    )
+
+    connection = Connection()
+    await _ws_unparsed_logs(hass, connection, {"id": 12, "card": "shinhan_0330"})
+    payload = connection.results[0][1]
+    assert payload["count"] == 2
+    assert payload["no_match"] == 2
+    assert [entry["raw"] for entry in payload["logs"]] == [
+        "두 번째 카드 승인 2,000원",
+        "첫 번째 카드 승인 1,000원",
+    ]
+
+    connection = Connection()
+    await _ws_clear_unparsed_logs(hass, connection, {"id": 13, "card": "shinhan_0330"})
+    assert connection.results[0][1] == {"cleared": 1}
+    assert runtime.unparsed_logs() == []
+
+
+@pytest.mark.asyncio
+async def test_unparsed_logs_of_one_group_skip_the_other_cards():
+    """A card's log does not show a failure that belongs to another group."""
+    hass, runtime = await setup_hub(
+        ("shinhan_0330", "내 카드"),
+        ("shinhan_5704", "가족 카드"),
+    )
+    runtime.unparsed["shinhan_5704"] = 1
+    runtime._record_unparsed(
+        "parse_error", "가족 카드 메시지", "shinhan_5704", posted_at=moment(4)
+    )
+
+    connection = Connection()
+    await _ws_unparsed_logs(hass, connection, {"id": 14, "card": "shinhan_0330"})
+    assert connection.results[0][1]["count"] == 0
+
+    connection = Connection()
+    await _ws_unparsed_logs(hass, connection, {"id": 15, "card": "shinhan_5704"})
+    payload = connection.results[0][1]
+    assert payload["count"] == 1
+    assert payload["logs"][0]["card_name"] == "가족 카드"
+
+
+def test_unparsed_log_buffer_is_bounded_and_deduplicated():
+    """The store keeps the newest entries only, without repeating one."""
+    store = CardBenefitStore(SimpleNamespace(), "entry_1")
+
+    for index in range(40):
+        store.add_unparsed_log({"id": f"log-{index}", "raw": f"메시지 {index}"})
+    store.add_unparsed_log({"id": "log-39", "raw": "메시지 39"})
+
+    logs = store.unparsed_logs()
+    assert len(logs) == 30
+    assert logs[-1]["id"] == "log-39"
+    assert [entry["id"] for entry in logs].count("log-39") == 1
+    assert logs[0]["id"] == "log-10"

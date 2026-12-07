@@ -6,7 +6,7 @@ from typing import Final
 
 DOMAIN: Final = "card_benefit"
 NAME: Final = "Card Benefit"
-VERSION: Final = "0.6.3"
+VERSION: Final = "0.7.0"
 
 PLATFORMS: Final = ["sensor", "text", "number"]
 
@@ -72,6 +72,10 @@ SERVICE_MOVIE: Final = "movie"
 # Events fired on the Home Assistant bus.
 EVENT_TRANSACTION: Final = "card_benefit_transaction"
 EVENT_LIMIT_REACHED: Final = "card_benefit_limit_reached"
+
+# Recent notifications that matched no card or failed to parse are kept so the
+# panel can show them and the user can register them with one tap.
+UNPARSED_LOG_LIMIT: Final = 30
 
 # Home Assistant storage.
 STORAGE_VERSION: Final = 1

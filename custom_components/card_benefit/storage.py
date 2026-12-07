@@ -10,7 +10,7 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 
-from .const import DOMAIN, STORAGE_VERSION
+from .const import DOMAIN, STORAGE_VERSION, UNPARSED_LOG_LIMIT
 from .models import Transaction
 from .profile import KST
 
@@ -42,6 +42,7 @@ class CardBenefitStore:
             "usage": {},
             "benefit": {},
             "category_overrides": {},
+            "unparsed_logs": [],
         }
 
     async def async_load(self) -> None:
@@ -71,6 +72,12 @@ class CardBenefitStore:
         overrides = stored.get("category_overrides")
         if isinstance(overrides, dict):
             self.data["category_overrides"] = overrides
+
+        logs = stored.get("unparsed_logs")
+        if isinstance(logs, list):
+            self.data["unparsed_logs"] = [
+                dict(item) for item in logs if isinstance(item, dict)
+            ][-UNPARSED_LOG_LIMIT:]
 
     def async_save(self) -> None:
         """Schedule a debounced save of the ledger."""
@@ -237,6 +244,30 @@ class CardBenefitStore:
             self.data["category_overrides"][slug] = overrides
         else:
             self.data["category_overrides"].pop(slug, None)
+
+    def unparsed_logs(self) -> list[dict[str, Any]]:
+        """Return the recent notifications that were not stored in a ledger.
+
+        They are kept oldest first so the newest entry is the last one; the
+        panel shows them newest first.
+        """
+        raw = self.data.get("unparsed_logs")
+        if not isinstance(raw, list):
+            return []
+        return [dict(item) for item in raw if isinstance(item, dict)]
+
+    def add_unparsed_log(self, entry: dict[str, Any]) -> None:
+        """Remember an unhandled notification, keeping the buffer bounded."""
+        logs = self.unparsed_logs()
+        ident = str(entry.get("id") or "")
+        if ident:
+            logs = [item for item in logs if str(item.get("id") or "") != ident]
+        logs.append(dict(entry))
+        self.data["unparsed_logs"] = logs[-UNPARSED_LOG_LIMIT:]
+
+    def clear_unparsed_logs(self) -> None:
+        """Drop the unhandled notification buffer."""
+        self.data["unparsed_logs"] = []
 
     def has_fingerprint(self, value: str) -> bool:
         """Return True when a notification was already processed."""
