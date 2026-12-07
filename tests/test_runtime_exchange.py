@@ -89,7 +89,9 @@ async def test_foreign_approval_is_priced_and_repriced(monkeypatch):
     stored = runtime.ledger(CARD)[-1]
     assert stored.foreign is True
     assert stored.amount == 20.88
-    assert stored.krw_amount == 29_232
+    assert stored.krw_base_amount == 29_232
+    assert stored.krw_amount == 29_869
+    assert stored.fx_markup_pct == 2.18
     assert stored.exchange_rate == 1400.0
     assert stored.exchange_rate_source == "fallback"
 
@@ -103,7 +105,9 @@ async def test_foreign_approval_is_priced_and_repriced(monkeypatch):
     await runtime._async_refresh_exchange_rates()
 
     repriced = runtime.ledger(CARD)[-1]
-    assert repriced.krw_amount == 31_320
+    assert repriced.krw_base_amount == 31_320
+    assert repriced.krw_amount == 32_003
+    assert repriced.fx_markup_pct == 2.18
     assert repriced.exchange_rate == 1500.0
     assert repriced.exchange_rate_source == "api"
 
@@ -120,5 +124,5 @@ async def test_a_refresh_without_an_answer_keeps_the_stored_rate(monkeypatch):
     await runtime._async_refresh_exchange_rates()
 
     stored = runtime.ledger(CARD)[-1]
-    assert stored.krw_amount == 29_232
+    assert stored.krw_amount == 29_869
     assert stored.exchange_rate_source == "fallback"

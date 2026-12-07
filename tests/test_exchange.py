@@ -43,12 +43,36 @@ class FakeSession:
 
 
 def test_fallback_table_prices_a_dollar_charge_in_won():
-    """20.88 USD is 29,232 won at the built-in rate."""
+    """20.88 USD is 29,232 won at the built-in rate, 29,869 with the markup."""
     conversion = exchange.convert(20.88, "USD")
 
-    assert conversion.krw_amount == 29_232
+    assert conversion.base_krw_amount == 29_232
+    assert conversion.krw_amount == 29_869
+    assert conversion.markup_pct == 2.18
+    assert conversion.markup_applied is True
     assert conversion.rate == 1400.0
     assert conversion.source == "fallback"
+
+
+def test_the_markup_can_be_turned_off_or_made_fit_visa():
+    """A card can price the plain 매매기준율 or the Visa fee instead."""
+    assert exchange.convert(20.88, "USD", markup_pct=0).krw_amount == 29_232
+    assert exchange.convert(20.88, "USD", markup_pct=2.28).krw_amount == 29_898
+    # A broken or absurd setting falls back to the default / the ceiling.
+    assert exchange.clamp_markup(None) == 2.18
+    assert exchange.clamp_markup("") == 2.18
+    assert exchange.clamp_markup("n/a") == 2.18
+    assert exchange.clamp_markup(-1) == 0.0
+    assert exchange.clamp_markup(999) == exchange.MAX_MARKUP_PCT
+
+
+def test_won_is_not_marked_up():
+    """Only a foreign amount carries the issuer spread and fees."""
+    conversion = exchange.convert(8_700, "KRW", markup_pct=2.18)
+
+    assert conversion.krw_amount == 8_700
+    assert conversion.markup_pct == 0
+    assert conversion.markup_applied is False
 
 
 def test_won_is_not_converted():
@@ -81,12 +105,12 @@ def test_cached_table_replaces_the_fallback_and_ignores_the_ttl():
         exchange.RateTable({"KRW": 1.0, "USD": 1500.0}, datetime.now(UTC), "api")
     )
 
-    assert exchange.convert(10, "USD").krw_amount == 15_000
+    assert exchange.convert(10, "USD").krw_amount == 15_327
     assert exchange.cache_is_fresh() is True
     assert exchange.cache_is_fresh(datetime.now(UTC) + timedelta(hours=7)) is False
     # Even past the TTL the fetched rate stays in use; the TTL only decides
     # when the next fetch happens.
-    assert exchange.convert(10, "USD").krw_amount == 15_000
+    assert exchange.convert(10, "USD").krw_amount == 15_327
 
 
 def test_parser_uses_the_cached_rate():
@@ -100,7 +124,7 @@ def test_parser_uses_the_cached_rate():
         posted_at=datetime(2026, 12, 7, 0, 10, tzinfo=KST),
     )
 
-    assert parsed.krw_amount == 31_320
+    assert parsed.krw_amount == 32_003
     assert parsed.exchange_rate == 1500.0
     assert parsed.exchange_rate_source == "api"
 

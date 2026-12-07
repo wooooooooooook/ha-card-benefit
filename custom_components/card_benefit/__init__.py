@@ -48,6 +48,7 @@ from .const import (
     CONF_DETAILED_SENSORS,
     CONF_DETECT_KEYWORDS,
     CONF_EXCLUDE_KEYWORDS,
+    CONF_FX_MARKUP_PCT,
     CONF_KEEP_DAYS,
     CONF_MAX_TRANSACTIONS,
     CONF_PACKAGE_ALLOWLIST,
@@ -98,6 +99,17 @@ REMOVE_TRANSACTION_SCHEMA = CARD_SCHEMA.extend(
     {vol.Required("transaction_id"): cv.string}
 )
 
+UPDATE_TRANSACTION_SCHEMA = CARD_SCHEMA.extend(
+    {
+        vol.Required("transaction_id"): cv.string,
+        vol.Optional("amount"): vol.Coerce(float),
+        vol.Optional("krw_amount"): vol.Coerce(float),
+        vol.Optional("channel"): vol.In(CHANNELS),
+        vol.Optional("tags"): vol.All(cv.ensure_list, [cv.string]),
+        vol.Optional("categories"): vol.All(cv.ensure_list, [cv.string]),
+    }
+)
+
 ADJUST_SPEND_SCHEMA = CARD_SCHEMA.extend(
     {
         vol.Required("amount"): vol.Coerce(float),
@@ -118,6 +130,8 @@ QUOTE_SCHEMA = CARD_SCHEMA.extend(
         # purchase at home.
         vol.Optional("currency"): cv.string,
         vol.Optional("foreign"): cv.boolean,
+        vol.Optional("krw_amount"): vol.Coerce(float),
+        vol.Optional("markup_pct"): vol.Coerce(float),
     }
 )
 
@@ -140,6 +154,7 @@ ADD_TRANSACTION_SCHEMA = CARD_SCHEMA.extend(
         vol.Optional("kind"): cv.string,
         vol.Optional("installment_months"): vol.Coerce(int),
         vol.Optional("currency"): cv.string,
+        vol.Optional("krw_amount"): vol.Coerce(float),
         vol.Optional("memo"): cv.string,
     }
 )
@@ -471,6 +486,24 @@ class CardBenefitRuntime(CardLookup):
                     CONF_EXCLUDE_KEYWORDS, data.get(CONF_EXCLUDE_KEYWORDS)
                 )
             )
+
+            if CONF_FX_MARKUP_PCT in settings:
+                raw = settings.get(CONF_FX_MARKUP_PCT)
+                if raw in (None, ""):
+                    data.pop(CONF_FX_MARKUP_PCT, None)
+                else:
+                    try:
+                        markup = float(raw)
+                    except (TypeError, ValueError) as err:
+                        raise HomeAssistantError(
+                            "fx_markup_pct must be a number"
+                        ) from err
+                    if not 0 <= markup <= exchange.MAX_MARKUP_PCT:
+                        raise HomeAssistantError(
+                            "fx_markup_pct must be between 0 and "
+                            f"{exchange.MAX_MARKUP_PCT:g}"
+                        )
+                    data[CONF_FX_MARKUP_PCT] = markup
 
         try:
             # Build first so invalid tiers, services or areas are rejected
@@ -870,7 +903,8 @@ class CardBenefitRuntime(CardLookup):
         built-in fallback. Once a real table is in use it is replaced, since
         the stored rate is what the limits and the previous-month spend use.
         Rates that already came from the API are left alone: a later refresh
-        must not change how a past transaction was valued.
+        must not change how a past transaction was valued. A won charge the
+        owner typed in after the 전표 was bought is final and never repriced.
         """
         try:
             await exchange.async_refresh(self.hass)
@@ -883,6 +917,7 @@ class CardBenefitRuntime(CardLookup):
         touched: set[CardBenefitStore] = set()
         for slug in self.profiles:
             store = self.store_for(slug)
+            profile = self.profiles[slug]
             transactions = store.transactions(slug)
             changed = False
             for transaction in transactions:
@@ -893,17 +928,24 @@ class CardBenefitRuntime(CardLookup):
                     exchange.SOURCE_FALLBACK,
                 ):
                     continue
-                conversion = exchange.convert(transaction.amount, transaction.currency)
+                conversion = exchange.convert(
+                    transaction.amount,
+                    transaction.currency,
+                    markup_pct=profile.fx_markup_pct,
+                )
                 if conversion.krw_amount is None:
                     continue
                 if (
                     transaction.krw_amount == conversion.krw_amount
                     and transaction.exchange_rate == conversion.rate
+                    and transaction.fx_markup_pct == conversion.markup_pct
                 ):
                     continue
                 transaction.krw_amount = conversion.krw_amount
                 transaction.exchange_rate = conversion.rate
                 transaction.exchange_rate_source = conversion.source
+                transaction.krw_base_amount = conversion.base_krw_amount
+                transaction.fx_markup_pct = conversion.markup_pct
                 changed = True
             if changed:
                 store.set_transactions(slug, transactions)
@@ -1029,6 +1071,7 @@ class CardBenefitRuntime(CardLookup):
             overrides=profile.category_overrides,
             posted_at=posted_at,
             tz=profile.timezone or dt_util.DEFAULT_TIME_ZONE,
+            markup_pct=profile.fx_markup_pct,
         )
 
         if not parsed.matched:
@@ -1081,6 +1124,8 @@ class CardBenefitRuntime(CardLookup):
             krw_amount=parsed.krw_amount,
             exchange_rate=parsed.exchange_rate,
             exchange_rate_source=parsed.exchange_rate_source,
+            krw_base_amount=parsed.krw_base_amount,
+            fx_markup_pct=parsed.fx_markup_pct,
             country=parsed.country,
             cancelled=parsed.cancelled,
             is_cancellation=parsed.cancelled,
@@ -1138,13 +1183,16 @@ class CardBenefitRuntime(CardLookup):
         kind: str | None = None,
         installment_months: int | None = None,
         currency: str = "KRW",
+        krw_amount: float | None = None,
         memo: str | None = None,
     ) -> Transaction:
         """Add a transaction the user typed in, for a missed notification.
 
         The entry is marked manual so the keep-days trimming does not drop a
         back-filled purchase, and a chosen category is learned for the merchant
-        exactly as it is when a stored row is edited.
+        exactly as it is when a stored row is edited. A foreign amount is
+        priced in won with the card's markup; a given ``krw_amount`` is the
+        real charge and is kept as it is.
         """
         profile = self.profile_for(slug)
         if profile is None:
@@ -1173,6 +1221,25 @@ class CardBenefitRuntime(CardLookup):
         if channel and channel in CHANNELS:
             tag_set.add(channel)
 
+        code = (currency or "KRW").strip().upper() or "KRW"
+        foreign = code != exchange.BASE_CURRENCY
+        conversion = (
+            exchange.convert(
+                float(amount), code, markup_pct=profile.fx_markup_pct
+            )
+            if foreign
+            else None
+        )
+        if foreign and krw_amount is not None:
+            # The real won charge read from the card app is final.
+            conversion = exchange.Conversion(
+                float(krw_amount),
+                conversion.rate if conversion else None,
+                exchange.SOURCE_MANUAL,
+                conversion.base_krw_amount if conversion else None,
+                conversion.markup_pct if conversion else profile.fx_markup_pct,
+            )
+
         transaction = Transaction(
             id=f"manual-{slug}-{uuid4().hex[:12]}",
             occurred_at=at,
@@ -1181,7 +1248,13 @@ class CardBenefitRuntime(CardLookup):
             card_slug=slug,
             kind=(kind or None),
             installment_months=installment_months,
-            currency=(currency or "KRW").strip().upper() or "KRW",
+            currency=code,
+            foreign=foreign,
+            krw_amount=conversion.krw_amount if conversion else None,
+            exchange_rate=conversion.rate if conversion else None,
+            exchange_rate_source=conversion.source if conversion else None,
+            krw_base_amount=conversion.base_krw_amount if conversion else None,
+            fx_markup_pct=conversion.markup_pct if conversion else None,
             categories=chosen,
             tags=tag_set,
             raw=(memo or "").strip(),
@@ -1243,12 +1316,16 @@ class CardBenefitRuntime(CardLookup):
         channel: str | None = None,
         tags: Iterable[str] | None = None,
         categories: Iterable[str] | None = None,
+        amount: float | None = None,
+        krw_amount: float | None = None,
     ) -> bool:
-        """Replace the editable tags and categories of a transaction.
+        """Replace the editable fields of a transaction.
 
         The panel edits a group screen, so the transaction can belong to a
         card of the other hub; the edit is stored with the card that paid and
-        the whole group is recomputed afterwards.
+        the whole group is recomputed afterwards. ``amount`` corrects a won
+        purchase, ``krw_amount`` the real won charge of a foreign one after
+        the 전표 was bought (it then stops following the exchange rate).
         """
         located = self._locate_transaction(slug, transaction_id)
         if located is None:
@@ -1265,6 +1342,38 @@ class CardBenefitRuntime(CardLookup):
         )
         if target is None:
             return False
+
+        if amount is not None:
+            value = float(amount)
+            if value <= 0:
+                raise HomeAssistantError("Amount must be greater than zero")
+            target.amount = value
+            if target.foreign:
+                # Keep the stored rate (and markup) and re-derive the won
+                # value, unless the won charge was read from the card app.
+                if (
+                    target.krw_amount is not None
+                    and target.exchange_rate
+                    and target.exchange_rate_source != exchange.SOURCE_MANUAL
+                ):
+                    base = target.amount * target.exchange_rate
+                    markup = target.fx_markup_pct or 0.0
+                    target.krw_base_amount = float(round(base))
+                    target.krw_amount = float(round(base * (1 + markup / 100)))
+            else:
+                target.exchange_rate = None
+                target.exchange_rate_source = None
+                target.krw_base_amount = None
+                target.fx_markup_pct = None
+
+        if krw_amount is not None:
+            value = float(krw_amount)
+            if value <= 0:
+                raise HomeAssistantError("Amount must be greater than zero")
+            target.krw_amount = value
+            # The charge read from the card app is the bill; a rate must not
+            # overwrite it on the next refresh.
+            target.exchange_rate_source = exchange.SOURCE_MANUAL
 
         merged = set(target.tags) - CHANNEL_TAGS - FLAG_TAGS
         if tags is not None:
@@ -1422,6 +1531,25 @@ class CardBenefitRuntime(CardLookup):
         currency = str(kwargs.get("currency") or "KRW").strip().upper() or "KRW"
         foreign = bool(kwargs.get("foreign")) or currency != "KRW"
         krw_amount = kwargs.get("krw_amount")
+        conversion: exchange.Conversion | None = None
+        if foreign:
+            conversion = exchange.convert(
+                float(amount),
+                currency,
+                markup_pct=(
+                    kwargs.get("markup_pct")
+                    if kwargs.get("markup_pct") is not None
+                    else profile.fx_markup_pct
+                ),
+            )
+            if krw_amount is not None:
+                conversion = exchange.Conversion(
+                    float(krw_amount),
+                    conversion.rate,
+                    exchange.SOURCE_MANUAL,
+                    conversion.base_krw_amount,
+                    conversion.markup_pct,
+                )
 
         member_slugs = self.group_members(profile)
         ledger: list[Transaction] = []
@@ -1439,7 +1567,11 @@ class CardBenefitRuntime(CardLookup):
             card_slug=slug,
             currency=currency,
             foreign=foreign,
-            krw_amount=float(krw_amount) if krw_amount is not None else None,
+            krw_amount=conversion.krw_amount if conversion else None,
+            exchange_rate=conversion.rate if conversion else None,
+            exchange_rate_source=conversion.source if conversion else None,
+            krw_base_amount=conversion.base_krw_amount if conversion else None,
+            fx_markup_pct=conversion.markup_pct if conversion else None,
             categories=categories.with_overseas(
                 categories.resolve(merchant, profile.category_overrides),
                 currency=currency,
@@ -1459,6 +1591,7 @@ class CardBenefitRuntime(CardLookup):
             group_transactions=ledger if len(member_slugs) > 1 else None,
             manual_usage=self._group_usage(profile),
             manual_benefit=self._group_benefit(profile),
+            conversion=conversion,
         )
 
 
@@ -1881,6 +2014,7 @@ async def _ws_rules(hass: HomeAssistant, connection, msg: dict[str, Any]) -> Non
                 "exclude_keywords": list(
                     subentry.data.get(CONF_EXCLUDE_KEYWORDS) or []
                 ),
+                "fx_markup_pct": profile.fx_markup_pct,
             },
             "templates": [
                 {"id": key, "name": value.get("name", key)}
@@ -1941,26 +2075,34 @@ async def _ws_update_rules(
         vol.Optional("channel"): vol.In(CHANNELS),
         vol.Optional("tags"): vol.All(cv.ensure_list, [cv.string]),
         vol.Optional("categories"): vol.All(cv.ensure_list, [cv.string]),
+        vol.Optional("amount"): vol.Coerce(float),
+        vol.Optional("krw_amount"): vol.Coerce(float),
     }
 )
 @websocket_api.async_response
 async def _ws_update_transaction(
     hass: HomeAssistant, connection, msg: dict[str, Any]
 ) -> None:
-    """Replace the editable tags and categories of one transaction."""
+    """Replace the editable fields of one transaction."""
     try:
         runtime = _resolve(hass, msg["card"])
     except HomeAssistantError as err:
         connection.send_error(msg["id"], "not_found", str(err))
         return
 
-    updated = await runtime.async_update_transaction(
-        msg["card"],
-        msg["transaction_id"],
-        channel=msg.get("channel"),
-        tags=msg.get("tags"),
-        categories=msg.get("categories"),
-    )
+    try:
+        updated = await runtime.async_update_transaction(
+            msg["card"],
+            msg["transaction_id"],
+            channel=msg.get("channel"),
+            tags=msg.get("tags"),
+            categories=msg.get("categories"),
+            amount=msg.get("amount"),
+            krw_amount=msg.get("krw_amount"),
+        )
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "invalid_transaction", str(err))
+        return
     if not updated:
         connection.send_error(msg["id"], "not_found", "Transaction not found")
         return
@@ -2048,7 +2190,6 @@ async def _ws_preview_message(
                 at=parsed.occurred_at or posted_at,
                 currency=parsed.currency,
                 foreign=parsed.foreign,
-                krw_amount=parsed.krw_amount,
             )
         except Exception:  # noqa: BLE001 - a quote must not hide the preview
             _LOGGER.exception("Failed to quote the preview of %s", msg["card"])
@@ -2068,6 +2209,7 @@ async def _ws_preview_message(
         vol.Optional("kind"): cv.string,
         vol.Optional("installment_months"): vol.Coerce(int),
         vol.Optional("currency"): cv.string,
+        vol.Optional("krw_amount"): vol.Coerce(float),
         vol.Optional("memo"): cv.string,
     }
 )
@@ -2093,6 +2235,7 @@ async def _ws_add_transaction(
             kind=msg.get("kind"),
             installment_months=msg.get("installment_months"),
             currency=msg.get("currency") or "KRW",
+            krw_amount=msg.get("krw_amount"),
             memo=msg.get("memo"),
         )
     except HomeAssistantError as err:
@@ -2139,6 +2282,7 @@ async def _ws_remove_transaction(
         vol.Optional("currency"): cv.string,
         vol.Optional("foreign"): cv.boolean,
         vol.Optional("krw_amount"): vol.Coerce(float),
+        vol.Optional("markup_pct"): vol.Coerce(float),
         vol.Optional("at"): cv.string,
     }
 )
@@ -2160,6 +2304,7 @@ async def _ws_quote(hass: HomeAssistant, connection, msg: dict[str, Any]) -> Non
             currency=msg.get("currency"),
             foreign=msg.get("foreign"),
             krw_amount=msg.get("krw_amount"),
+            markup_pct=msg.get("markup_pct"),
         )
     except HomeAssistantError as err:
         connection.send_error(msg["id"], "invalid_quote", str(err))
@@ -2346,6 +2491,19 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         ):
             raise HomeAssistantError("Transaction not found")
 
+    async def _update_transaction(call: ServiceCall) -> None:
+        runtime = _resolve(hass, call.data["card"])
+        if not await runtime.async_update_transaction(
+            call.data["card"],
+            call.data["transaction_id"],
+            amount=call.data.get("amount"),
+            krw_amount=call.data.get("krw_amount"),
+            channel=call.data.get("channel"),
+            tags=call.data.get("tags"),
+            categories=call.data.get("categories"),
+        ):
+            raise HomeAssistantError("Transaction not found")
+
     async def _adjust_spend(call: ServiceCall) -> None:
         runtime = _resolve(hass, call.data["card"])
         await runtime.async_adjust_spend(
@@ -2368,6 +2526,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             kind=call.data.get("kind"),
             installment_months=call.data.get("installment_months"),
             currency=call.data.get("currency") or "KRW",
+            krw_amount=call.data.get("krw_amount"),
             memo=call.data.get("memo"),
         )
         return {"added": True, "transaction": transaction.to_dict()}
@@ -2382,6 +2541,8 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             at=call.data.get("at"),
             currency=call.data.get("currency"),
             foreign=call.data.get("foreign"),
+            krw_amount=call.data.get("krw_amount"),
+            markup_pct=call.data.get("markup_pct"),
         )
 
     async def _test_template(call: ServiceCall) -> dict[str, Any]:
@@ -2402,6 +2563,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
                 overrides=profile.category_overrides,
                 posted_at=dt_util.utcnow(),
                 tz=dt_util.DEFAULT_TIME_ZONE,
+                markup_pct=profile.fx_markup_pct,
             )
         else:
             result = parser.parse_message(
@@ -2428,6 +2590,12 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         "remove_transaction",
         _remove_transaction,
         schema=REMOVE_TRANSACTION_SCHEMA,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "update_transaction",
+        _update_transaction,
+        schema=UPDATE_TRANSACTION_SCHEMA,
     )
     hass.services.async_register(
         DOMAIN, "adjust_spend", _adjust_spend, schema=ADJUST_SPEND_SCHEMA

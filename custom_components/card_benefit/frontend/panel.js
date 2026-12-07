@@ -301,8 +301,20 @@ class CardBenefitPanel extends HTMLElement {
     const currency = tx?.currency || "KRW";
     const rate = Number(tx?.exchange_rate || 0);
     if (currency === "KRW" || !(rate > 0)) return "";
-    const parts = [`적용 환율 1 ${escapeHtml(currency)} = ${this._won(rate)}`];
+    const code = escapeHtml(currency);
+    const manual = tx?.exchange_rate_source === "manual";
+    const pct = Number(tx?.fx_markup_pct || 0);
+    const base = Number(tx?.krw_base_amount || 0);
     const krw = Number(tx?.krw_amount || 0);
+    if (manual) {
+      const parts = [`1 ${code} = ${this._won(rate)} 기준`];
+      if (base > 0) parts.push(`매매기준율 ${this._won(base)}`);
+      if (krw > 0) parts.push(`카드사 청구 ${this._won(krw)} 직접 입력`);
+      return `<div class="rate">${parts.join(" · ")}</div>`;
+    }
+    const parts = [`적용 환율 1 ${code} = ${this._won(rate)}`];
+    if (pct > 0) parts.push(`전신환·수수료 +${this._percent(pct)}`);
+    if (base > 0 && pct > 0) parts.push(`기준 환산 ${this._won(base)}`);
     if (krw > 0) parts.push(`원화 환산 ${this._won(krw)}`);
     return `<div class="rate">${parts.join(" · ")}</div>`;
   }
@@ -731,7 +743,8 @@ class CardBenefitPanel extends HTMLElement {
                   <summary><strong>결제 전 예상 조회</strong><span>가맹점과 금액으로 지금 결제할 때의 혜택을 계산합니다</span></summary>
                   <form id="quote-form">
                     <input id="quote-merchant" type="text" placeholder="가맹점" aria-label="가맹점">
-                    <input id="quote-amount" type="number" inputmode="numeric" placeholder="금액" aria-label="금액">
+                    <input id="quote-amount" type="number" inputmode="decimal" step="any" placeholder="금액" aria-label="금액">
+                    <input id="quote-currency" type="text" maxlength="3" placeholder="KRW" aria-label="통화 (해외면 USD)">
                     <select id="quote-channel" aria-label="채널">${quoteChannels}</select>
                     <button type="submit">조회</button>
                   </form>
@@ -1382,6 +1395,16 @@ class CardBenefitPanel extends HTMLElement {
         </div>`
       : `<button class="danger" id="delete">삭제</button>`;
 
+    const foreign = (tx.currency || "KRW") !== "KRW";
+    const amountField = foreign
+      ? `<div class="field"><span>청구 원화 금액</span><input type="number" inputmode="numeric" step="1" id="edit-krw-amount" value="${escapeHtml(
+          Number(tx.krw_amount || 0) || ""
+        )}" placeholder="카드사 앱의 청구 금액"></div>
+        <p class="hint">전표 매입 뒤 카드사 앱에 뜨 청구 금액을 넣으면 그 금액으로 계산합니다(환율 재계산 없음).</p>`
+      : `<div class="field"><span>금액</span><input type="number" inputmode="decimal" step="any" id="edit-amount" value="${escapeHtml(
+          Number(tx.amount || 0) || ""
+        )}"></div>`;
+
     return `
       <div class="overlay" id="editor-overlay">
         <div class="sheet" role="dialog" aria-modal="true" aria-label="거래 편집">
@@ -1397,6 +1420,7 @@ class CardBenefitPanel extends HTMLElement {
             <button class="icon" id="editor-close" aria-label="닫기">×</button>
           </div>
           ${this._exchangeNote(tx)}
+          ${amountField}
           <div class="field"><span>채널</span><select id="channel">${channelOptions}</select></div>
           <div class="field"><span>태그</span><div class="checks">${flagInputs}</div></div>
           <div class="field"><span>카테고리</span><div class="checks">${
@@ -1430,6 +1454,7 @@ class CardBenefitPanel extends HTMLElement {
       posted_at: toLocalInput(prefill.posted_at),
       merchant: prefill.merchant || "",
       amount: prefill.amount || "",
+      currency: prefill.currency || "",
       at: toLocalInput(new Date().toISOString()),
       channel: "offline",
       categories: [],
@@ -1513,9 +1538,12 @@ class CardBenefitPanel extends HTMLElement {
       <div class="field"><span>가맹점</span><input type="text" id="add-merchant" value="${escapeHtml(
         adding.merchant
       )}" placeholder="가맹점 이름"></div>
-      <div class="field"><span>금액</span><input type="number" inputmode="numeric" id="add-amount" value="${escapeHtml(
+      <div class="field"><span>금액</span><input type="number" inputmode="decimal" step="any" id="add-amount" value="${escapeHtml(
         adding.amount
       )}" placeholder="금액"></div>
+      <div class="field"><span>통화</span><input type="text" id="add-currency" maxlength="3" value="${escapeHtml(
+        adding.currency || ""
+      )}" placeholder="KRW (해외면 USD)"></div>
       <div class="field"><span>일시</span><input type="datetime-local" id="add-at" value="${escapeHtml(
         adding.at
       )}"></div>
@@ -1590,6 +1618,7 @@ class CardBenefitPanel extends HTMLElement {
     bind("add-posted", "posted_at");
     bind("add-merchant", "merchant");
     bind("add-amount", "amount");
+    bind("add-currency", "currency");
     bind("add-at", "at");
     bind("add-card", "card", "change");
     bind("add-channel", "channel", "change");
@@ -1632,6 +1661,7 @@ class CardBenefitPanel extends HTMLElement {
       ["add-posted", "posted_at"],
       ["add-merchant", "merchant"],
       ["add-amount", "amount"],
+      ["add-currency", "currency"],
       ["add-at", "at"],
       ["add-channel", "channel"],
     ]) {
@@ -1677,10 +1707,13 @@ class CardBenefitPanel extends HTMLElement {
           }${quote.plan_day ? " · 플랜데이 2배" : ""}`
         : escapeHtml(quote.reason || "예상 혜택 없음");
     }
+    const amountText = parsed.foreign && parsed.krw_amount
+      ? `${Number(parsed.amount || 0).toLocaleString("ko-KR")} ${escapeHtml(
+          parsed.currency || ""
+        )} · ${this._won(parsed.krw_amount)}`
+      : this._won(parsed.amount);
     return `<div class="preview-card">
-      <div><strong>${escapeHtml(parsed.merchant || "-")}</strong><span>${this._won(
-        parsed.amount
-      )}</span></div>
+      <div><strong>${escapeHtml(parsed.merchant || "-")}</strong><span>${amountText}</span></div>
       <small>${escapeHtml(formatTime(parsed.occurred_at))} · ${escapeHtml(
         categories
       )}</small>
@@ -1804,11 +1837,18 @@ class CardBenefitPanel extends HTMLElement {
         channel: adding.channel || "offline",
         tags: adding.flags || [],
         categories: adding.categories || [],
+        ...(String(adding.currency || "").trim()
+          ? { currency: String(adding.currency).trim().toUpperCase() }
+          : {}),
       });
       const name = this._cardName(adding.card);
+      const code = String(adding.currency || "").trim().toUpperCase();
+      const label = code
+        ? `${amount.toLocaleString("ko-KR")} ${code}`
+        : this._won(amount);
       this._adding = null;
       await this._reloadAfterChange(
-        `${name}에 ${merchant} ${this._won(amount)}을 추가했습니다.`
+        `${name}에 ${merchant} ${label}을 추가했습니다.`
       );
     } catch (err) {
       adding.busy = false;
@@ -1990,6 +2030,17 @@ class CardBenefitPanel extends HTMLElement {
     if (Number(quote.spendable || 0) > 0) {
       parts.push(`결제 후 이 영역 사용 가능 ${this._won(quote.spendable)}`);
     }
+    if (Number(quote.won_amount || 0) > 0) {
+      parts.push(
+        `환산 ${this._won(quote.won_amount)}${
+          Number(quote.fx_markup_pct) > 0
+            ? ` (기준 ${this._won(quote.base_won_amount)} + ${this._percent(
+                quote.fx_markup_pct
+              )})`
+            : ""
+        }`
+      );
+    }
     if (quote.count_remaining !== null && quote.count_remaining !== undefined) {
       parts.push(`결제 후 남은 횟수 ${quote.count_remaining}회`);
     }
@@ -2011,6 +2062,11 @@ class CardBenefitPanel extends HTMLElement {
       root.getElementById("quote-merchant")?.value || ""
     ).trim();
     const amount = Number(root.getElementById("quote-amount")?.value || 0);
+    const currency = String(
+      root.getElementById("quote-currency")?.value || ""
+    )
+      .trim()
+      .toUpperCase();
     const channel = root.getElementById("quote-channel")?.value || "";
     if (!this._card) return;
     if (!merchant) {
@@ -2034,6 +2090,7 @@ class CardBenefitPanel extends HTMLElement {
         merchant,
         amount,
         channel: channel || undefined,
+        currency: currency || undefined,
         at: new Date().toISOString(),
       });
       this._quoteStatus = "";
@@ -2192,6 +2249,9 @@ class CardBenefitPanel extends HTMLElement {
           <label class="wide">제외 문구 (쉼표 구분)<input type="text" value="${escapeHtml(
             (settings.exclude_keywords || []).join(", ")
           )}" data-kind="settings" data-field="exclude_keywords"></label>
+          <label>해외 환율 보정 (%)<input type="number" min="0" max="50" step="0.01" value="${escapeHtml(
+            settings.fx_markup_pct ?? 2.18
+          )}" data-kind="settings" data-field="fx_markup_pct"></label>
         </div>
         <p class="hint">사용자 정규식에는 <code>(?P&lt;amount&gt;...)</code>와 <code>(?P&lt;merchant&gt;...)</code> 이름 그룹이 꼭 필요합니다. JSON의 백슬래시는 이 입력란에 그대로 넣으세요.</p>
       </div>
@@ -2885,6 +2945,10 @@ class CardBenefitPanel extends HTMLElement {
       template: String(field("template")),
       detect_keywords: keywords(field("detect_keywords")),
       exclude_keywords: keywords(field("exclude_keywords")),
+      fx_markup_pct:
+        String(field("fx_markup_pct")).trim() === ""
+          ? ""
+          : Number(field("fx_markup_pct")),
     };
   }
 
@@ -2926,15 +2990,33 @@ class CardBenefitPanel extends HTMLElement {
       this.shadowRoot.querySelectorAll("input[data-category]:checked")
     ).map((input) => input.dataset.category);
 
+    const payload = {
+      type: "card_benefit/update_transaction",
+      card: this._selected.card_slug || this._card,
+      transaction_id: this._selected.id,
+      channel,
+      tags,
+      categories,
+    };
+    // An amount is sent only when it was actually edited, so saving a category
+    // never turns a rate-priced foreign row into a hand-typed charge.
+    const krwInput = this.shadowRoot.getElementById("edit-krw-amount");
+    if (krwInput) {
+      const value = Number(krwInput.value || 0);
+      if (value > 0 && value !== Number(this._selected.krw_amount || 0)) {
+        payload.krw_amount = value;
+      }
+    }
+    const wonInput = this.shadowRoot.getElementById("edit-amount");
+    if (wonInput) {
+      const value = Number(wonInput.value || 0);
+      if (value > 0 && value !== Number(this._selected.amount || 0)) {
+        payload.amount = value;
+      }
+    }
+
     try {
-      await this._ws({
-        type: "card_benefit/update_transaction",
-        card: this._selected.card_slug || this._card,
-        transaction_id: this._selected.id,
-        channel,
-        tags,
-        categories,
-      });
+      await this._ws(payload);
       this._status = "저장했습니다.";
       await this._loadTransactions();
     } catch (err) {

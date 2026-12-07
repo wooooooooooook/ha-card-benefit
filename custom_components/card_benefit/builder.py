@@ -11,7 +11,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from datetime import time, tzinfo
 from typing import Any
 
-from . import parser, presets
+from . import exchange, parser, presets
 from .const import (
     CONF_BILLING_DAY,
     CONF_BRAND,
@@ -21,6 +21,7 @@ from .const import (
     CONF_DETECT_KEYWORDS,
     CONF_EXCLUDE_KEYWORDS,
     CONF_EXCLUSIONS,
+    CONF_FX_MARKUP_PCT,
     CONF_GROUP,
     CONF_HOLDER,
     CONF_NAME,
@@ -135,6 +136,7 @@ def build_profile(
         transit_type=str(data.get(CONF_TRANSIT_TYPE, TRANSIT_MOBILE)),
         registered_month=data.get(CONF_REGISTERED_MONTH) or None,
         plan_day=bool(data.get(CONF_PLAN_DAY, True)),
+        fx_markup_pct=exchange.clamp_markup(data.get(CONF_FX_MARKUP_PCT)),
         timezone=timezone,
         template_id=template_id,
         template=data.get(CONF_TEMPLATE) or None,

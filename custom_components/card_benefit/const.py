@@ -6,7 +6,7 @@ from typing import Final
 
 DOMAIN: Final = "card_benefit"
 NAME: Final = "Card Benefit"
-VERSION: Final = "0.7.4"
+VERSION: Final = "0.7.5"
 
 PLATFORMS: Final = ["sensor", "text", "number"]
 
@@ -45,6 +45,12 @@ CONF_SERVICES: Final = "services"
 CONF_EXCLUSIONS: Final = "exclusions"
 CONF_CATEGORY_OVERRIDES: Final = "category_overrides"
 CONF_ADVANCED: Final = "advanced"
+
+# Shinhan's overseas conversion: 전신환매도율 spread ~1.0% + brand fee (Master
+# 1.0% / Visa 1.1%) + overseas service fee 0.18%. Each card can override it
+# (0 turns the correction off).
+CONF_FX_MARKUP_PCT: Final = "fx_markup_pct"
+DEFAULT_FX_MARKUP_PCT: Final = 2.18
 
 RESET_BASIS_CALENDAR: Final = "calendar"
 RESET_BASIS_STATEMENT: Final = "statement"

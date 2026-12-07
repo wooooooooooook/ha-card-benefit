@@ -8,8 +8,15 @@ network.
 
 The network is always optional: until the first successful fetch - and when
 every provider is unreachable - a built-in table of major currencies keeps the
-integration working offline and in tests. The card issuer bills with its own
-rate, so a small difference from the actual won charge is expected.
+integration working offline and in tests.
+
+The free providers quote the 매매기준율 (the mid rate), while the issuer bills
+the 전신환매도율 (the selling rate for outgoing transfers) plus its overseas
+fees. Shinhan charges roughly +1.0% for the selling-rate spread, +1.0% (Master)
+or +1.1% (Visa) for the international brand and +0.18% for its own overseas
+service fee, so a foreign approval is marked up by ``fx_markup_pct`` (2.18% by
+default, per card) to sit close to the real won charge. The markup is applied
+here, once, and the resulting won amount is what the ledger keeps.
 """
 
 from __future__ import annotations
@@ -21,6 +28,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import aiohttp
+
+from .const import DEFAULT_FX_MARKUP_PCT
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -69,15 +78,32 @@ FALLBACK_RATES: dict[str, float] = {
 
 SOURCE_FALLBACK = "fallback"
 SOURCE_KRW = "krw"
+# The won charge was read from the card app after the 전표 was bought, so it is
+# the real bill and never recomputed from a rate.
+SOURCE_MANUAL = "manual"
+# A markup far beyond the card fees would be a typo, not a setting.
+MAX_MARKUP_PCT = 50.0
 
 
 @dataclass(frozen=True, slots=True)
 class Conversion:
-    """A foreign amount expressed in won."""
+    """A foreign amount expressed in won.
+
+    ``base_krw_amount`` is the plain 매매기준율 value, ``krw_amount`` the value
+    after the issuer's spread and fees, and ``markup_pct`` the percentage that
+    was added between the two.
+    """
 
     krw_amount: float | None = None
     rate: float | None = None
     source: str | None = None
+    base_krw_amount: float | None = None
+    markup_pct: float = 0.0
+
+    @property
+    def markup_applied(self) -> bool:
+        """Return True when the won amount carries the issuer markup."""
+        return self.markup_pct > 0 and self.rate not in (None, 1.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,16 +160,32 @@ def reset_cache() -> None:
     set_table(None)
 
 
+def clamp_markup(markup_pct: float | None) -> float:
+    """Return a usable markup percentage for a card setting."""
+    if markup_pct is None or markup_pct == "":
+        return float(DEFAULT_FX_MARKUP_PCT)
+    try:
+        value = float(markup_pct)
+    except (TypeError, ValueError):
+        return float(DEFAULT_FX_MARKUP_PCT)
+    if value != value:  # NaN
+        return float(DEFAULT_FX_MARKUP_PCT)
+    return min(max(value, 0.0), MAX_MARKUP_PCT)
+
+
 def convert(
     amount: float,
     currency: str | None,
     *,
     table: RateTable | None = None,
+    markup_pct: float | None = None,
 ) -> Conversion:
-    """Return the won amount of a foreign charge.
+    """Return the won amount of a foreign charge, incl. the issuer markup.
 
-    Never raises: a currency the table does not know stays unconverted
-    (``krw_amount`` is None) instead of being guessed or counted one to one.
+    ``markup_pct`` is the card's 전신환매도율 spread and overseas fees (2.18%
+    by default for a Master card); 0 prices the plain 매매기준율. Never raises:
+    a currency the table does not know stays unconverted (``krw_amount`` is
+    None) instead of being guessed or counted one to one.
     """
     try:
         value = float(amount)
@@ -152,13 +194,19 @@ def convert(
 
     code = str(currency or BASE_CURRENCY).strip().upper()
     if code == BASE_CURRENCY:
-        return Conversion(value, 1.0, SOURCE_KRW)
+        return Conversion(value, 1.0, SOURCE_KRW, value, 0.0)
 
     rates = table or current_table()
     rate = rates.rate(code)
     if rate is None:
         return Conversion(None, None, None)
-    return Conversion(float(round(value * rate)), rate, rates.source)
+
+    markup = clamp_markup(markup_pct)
+    base = value * rate
+    billed = base * (1 + markup / 100)
+    return Conversion(
+        float(round(billed)), rate, rates.source, float(round(base)), markup
+    )
 
 
 def _invert(values: Any) -> dict[str, float] | None:

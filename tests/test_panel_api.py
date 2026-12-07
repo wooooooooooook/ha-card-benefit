@@ -6,7 +6,7 @@ like ``test_ws_group.py`` and ``test_cross_hub.py``.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
@@ -22,6 +22,9 @@ from custom_components.card_benefit import (
     _ws_remove_transaction,
     _ws_transactions,
     _ws_unparsed_logs,
+    _ws_update_transaction,
+    builder,
+    exchange,
 )
 from custom_components.card_benefit.const import DOMAIN
 from custom_components.card_benefit.registry import CardBenefitRegistry
@@ -29,6 +32,7 @@ from custom_components.card_benefit.storage import CardBenefitStore
 from tests.fixtures import (
     KST,
     SAMPLE_SHINHAN,
+    SAMPLE_SHINHAN_FOREIGN_USD,
     card_data,
 )
 
@@ -64,9 +68,18 @@ class Hass:
         self.data = {}
         self.bus = Bus()
         self._entries = list(entries)
+        self.updated_subentries = []
         self.config_entries = SimpleNamespace(
-            async_entries=lambda domain: self._entries
+            async_entries=lambda domain: self._entries,
+            async_update_subentry=self._update_subentry,
         )
+
+    def _update_subentry(self, entry, subentry, *, data=None):
+        """Store a card's edited settings the way Home Assistant does."""
+        if data is not None:
+            subentry.data = dict(data)
+        self.updated_subentries.append((entry, subentry))
+        return True
 
 
 def make_subentry(slug: str, name: str, group: str = ""):
@@ -568,8 +581,13 @@ async def test_a_preview_of_a_foreign_message_quotes_the_overseas_area():
     assert payload["parsed"]["channel"] is None
     assert payload["quote"]["area"] == "overseas"
     assert payload["quote"]["rate"] == pytest.approx(0.05)
-    # 5.71 USD is 7,994 won at the fallback rate, so 5% is 399 won.
-    assert payload["quote"]["discount"] == 399
+    # 5.71 USD is 7,994 won at the fallback rate, 8,168 with the 2.18%
+    # spread and fees, so 5% is 408 won.
+    assert payload["parsed"]["fx_markup_pct"] == 2.18
+    assert payload["quote"]["won_amount"] == 8_168
+    assert payload["quote"]["base_won_amount"] == 7_994
+    assert payload["quote"]["fx_markup_pct"] == 2.18
+    assert payload["quote"]["discount"] == 408
 
 
 @pytest.mark.asyncio
@@ -597,3 +615,167 @@ async def test_a_chosen_channel_replaces_the_inferred_one():
     assert stored.channel == "offline"
     assert stored.tags == {"offline"}
     assert runtime.state(slug).month_benefit == 0
+
+
+@pytest.mark.asyncio
+async def test_a_foreign_charge_is_corrected_to_the_billed_won(monkeypatch):
+    """The 전표 is bought: the card app의 청구 원화 금액이 최종값이 된다."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    slug = "shinhan_0330"
+
+    await runtime.async_parse_message(
+        slug, SAMPLE_SHINHAN_FOREIGN_USD, posted_at=moment(7, 0)
+    )
+    stored = runtime.ledger(slug)[-1]
+    # 20.88 USD × 1,400 = 29,232원, +2.18% = 29,869원, so 5% is 1,493원.
+    assert stored.krw_amount == 29_869
+    assert runtime.state(slug).month_benefit == 1_493
+
+    connection = Connection()
+    await _ws_update_transaction(
+        hass,
+        connection,
+        {
+            "id": 21,
+            "card": slug,
+            "transaction_id": stored.id,
+            "krw_amount": 30_100,
+        },
+    )
+
+    assert connection.errors == []
+    assert connection.results[0][1] == {"updated": True}
+    after = runtime.ledger(slug)[-1]
+    assert after.krw_amount == 30_100
+    assert after.exchange_rate_source == "manual"
+    assert runtime.state(slug).month_benefit == 1_505
+
+    # A later rate refresh leaves the charge the card app reported alone.
+    async def fake_refresh(_hass, *, force: bool = False) -> bool:
+        exchange.set_table(
+            exchange.RateTable({"KRW": 1.0, "USD": 1450.0}, datetime.now(UTC), "api")
+        )
+        return True
+
+    monkeypatch.setattr(exchange, "async_refresh", fake_refresh)
+    await runtime._async_refresh_exchange_rates()
+
+    assert runtime.ledger(slug)[-1].krw_amount == 30_100
+
+
+@pytest.mark.asyncio
+async def test_a_won_charge_is_corrected_and_the_benefit_follows():
+    """Editing the amount of a won purchase recomputes the ledger at once."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    slug = "shinhan_0330"
+
+    transaction = await runtime.async_add_manual_transaction(
+        slug, amount=20_000, merchant="이마트", occurred_at=moment(2, 8)
+    )
+    assert runtime.state(slug).month_benefit == 2_000
+
+    await runtime.async_update_transaction(slug, transaction.id, amount=30_000)
+
+    stored = next(item for item in runtime.ledger(slug) if item.id == transaction.id)
+    assert stored.amount == 30_000
+    assert runtime.state(slug).month_benefit == 3_000
+
+    with pytest.raises(HomeAssistantError):
+        await runtime.async_update_transaction(slug, transaction.id, amount=0)
+
+
+@pytest.mark.asyncio
+async def test_a_missed_foreign_charge_is_priced_from_its_currency():
+    """A 해외 결제 typed in by hand is converted and can keep a known charge."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    slug = "shinhan_0330"
+
+    converted = await runtime.async_add_manual_transaction(
+        slug,
+        amount=20.88,
+        merchant="WWW.ALIEXP",
+        occurred_at=moment(6, 9),
+        currency="USD",
+    )
+    assert converted.foreign is True
+    assert converted.krw_amount == 29_869
+    assert converted.fx_markup_pct == 2.18
+    assert runtime.state(slug).month_benefit == 1_493
+
+    known = await runtime.async_add_manual_transaction(
+        slug,
+        amount=20.88,
+        merchant="AMAZON.COM",
+        occurred_at=moment(6, 10),
+        currency="USD",
+        krw_amount=30_500,
+    )
+    assert known.krw_amount == 30_500
+    assert known.exchange_rate_source == "manual"
+
+
+@pytest.mark.asyncio
+async def test_a_quote_can_price_the_plain_mid_rate_or_visa():
+    """The markup used by a quote follows the card unless one is given."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    slug = "shinhan_0330"
+
+    connection = Connection()
+    await _ws_quote(
+        hass,
+        connection,
+        {
+            "id": 31,
+            "card": slug,
+            "merchant": "WWW.ALIEXP",
+            "amount": 20.88,
+            "currency": "USD",
+        },
+    )
+    marked = connection.results[0][1]
+    assert marked["won_amount"] == 29_869
+    assert marked["base_won_amount"] == 29_232
+    assert marked["fx_markup_pct"] == 2.18
+
+    connection = Connection()
+    await _ws_quote(
+        hass,
+        connection,
+        {
+            "id": 32,
+            "card": slug,
+            "merchant": "WWW.ALIEXP",
+            "amount": 20.88,
+            "currency": "USD",
+            "markup_pct": 0,
+        },
+    )
+    plain = connection.results[0][1]
+    assert plain["won_amount"] == 29_232
+    assert plain["fx_markup_pct"] == 0
+
+
+@pytest.mark.asyncio
+async def test_the_cards_markup_is_kept_from_the_panel_settings():
+    """The percentage set in the rules screen is what the next parse uses."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    slug = "shinhan_0330"
+
+    settings = {
+        "template_id": "shinhan",
+        "template": "",
+        "detect_keywords": ["신한"],
+        "exclude_keywords": [],
+        "fx_markup_pct": 2.28,
+    }
+    assert await runtime.async_set_rules(slug, {}, settings) is True
+
+    subentry = runtime.subentry(slug)
+    assert subentry.data["fx_markup_pct"] == 2.28
+    rebuilt = builder.build_profile(subentry.data)
+    assert rebuilt.fx_markup_pct == 2.28
+
+    with pytest.raises(HomeAssistantError):
+        await runtime.async_set_rules(
+            slug, {}, {**settings, "fx_markup_pct": 80}
+        )

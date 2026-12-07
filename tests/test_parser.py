@@ -107,11 +107,27 @@ def test_foreign_message():
     assert parsed.foreign is True
     assert parsed.currency == "JPY"
     assert parsed.amount == 12205
-    assert parsed.krw_amount == round(12205 * 9.30)
+    # 12,205 엔 at the fallback 9.30 won/엔, marked up by the default 2.18%.
+    assert parsed.krw_base_amount == 113_507
+    assert parsed.krw_amount == 115_981
+    assert parsed.fx_markup_pct == 2.18
     assert parsed.exchange_rate == 9.30
     assert parsed.exchange_rate_source == "fallback"
     assert parsed.country == "JP"
     assert parsed.merchant == "LAWSON ENT"
+
+
+def test_foreign_message_honours_the_card_markup():
+    """The card's spread and fees decide the won value of a foreign charge."""
+    at = datetime(2026, 12, 7, 0, 10, tzinfo=KST)
+
+    off = _parse(SAMPLE_SHINHAN_FOREIGN_USD, posted_at=at, markup_pct=0)
+    visa = _parse(SAMPLE_SHINHAN_FOREIGN_USD, posted_at=at, markup_pct=2.28)
+
+    assert off.krw_amount == 29_232
+    assert off.fx_markup_pct == 0
+    assert visa.krw_amount == round(29_232 * 1.0228)
+    assert visa.fx_markup_pct == 2.28
 
 
 def test_foreign_dollar_message_from_the_app():
@@ -126,8 +142,10 @@ def test_foreign_dollar_message_from_the_app():
     assert parsed.card_ref == "0330"
     assert parsed.amount == 20.88
     assert parsed.currency == "USD"
-    # 20.88 USD at the fallback 1,400 won/USD.
-    assert parsed.krw_amount == 29_232
+    # 20.88 USD at the fallback 1,400 won/USD, plus the 2.18% card markup.
+    assert parsed.krw_base_amount == 29_232
+    assert parsed.krw_amount == 29_869
+    assert parsed.fx_markup_pct == 2.18
     assert parsed.exchange_rate == 1400.0
     assert parsed.exchange_rate_source == "fallback"
     assert parsed.country == "LU"
@@ -196,7 +214,7 @@ def test_foreign_dollar_cancellation_message():
     assert parsed.cancelled is True
     assert parsed.amount == 20.88
     assert parsed.currency == "USD"
-    assert parsed.krw_amount == 29_232
+    assert parsed.krw_amount == 29_869
     assert parsed.cumulative == 616479
 
 

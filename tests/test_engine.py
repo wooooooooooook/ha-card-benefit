@@ -48,6 +48,8 @@ def stored(message: str, posted_at: datetime) -> Transaction:
         krw_amount=parsed.krw_amount,
         exchange_rate=parsed.exchange_rate,
         exchange_rate_source=parsed.exchange_rate_source,
+        krw_base_amount=parsed.krw_base_amount,
+        fx_markup_pct=parsed.fx_markup_pct,
         country=parsed.country,
         categories=parsed.categories,
     )
@@ -305,11 +307,14 @@ def test_overseas_approval_earns_the_overseas_area_benefit():
     assert "overseas" in row.categories
     state = engine.evaluate(profile, [previous_spend(), row], now)
 
-    # 20.88 USD at the fallback 1,400 won/USD is 29,232 won.
+    # 20.88 USD at the fallback 1,400 won/USD is 29,232 won, marked up by the
+    # card's 2.18% 전신환매도율 spread and fees to 29,869 won.
     overseas = state.services["daily_plan"].areas["overseas"]
-    assert overseas.used_spend == 29_232
-    assert overseas.discount == 1_461
-    assert state.month_benefit == 1_461
+    assert row.krw_base_amount == 29_232
+    assert row.fx_markup_pct == 2.18
+    assert overseas.used_spend == 29_869
+    assert overseas.discount == 1_493
+    assert state.month_benefit == 1_493
     area = next(
         item for item in state.discounts if item["transaction_id"] == row.id
     )
@@ -328,12 +333,13 @@ def test_overseas_approval_uses_the_fetched_rate_for_the_benefit():
     message_at = datetime(2026, 12, 7, 0, 10, tzinfo=KST)
     row = stored(SAMPLE_SHINHAN_FOREIGN_USD, message_at)
 
-    assert row.krw_amount == 27_546
+    assert row.krw_base_amount == 27_546
+    assert row.krw_amount == 28_147
     state = engine.evaluate(
         profile, [previous_spend(), row], datetime(2026, 12, 7, 1, 0, tzinfo=KST)
     )
 
-    assert state.services["daily_plan"].areas["overseas"].discount == 1_377
+    assert state.services["daily_plan"].areas["overseas"].discount == 1_407
 
 
 def test_overseas_approval_stored_before_the_rule_still_earns_it():
@@ -355,7 +361,7 @@ def test_overseas_approval_stored_before_the_rule_still_earns_it():
 
     assert row.categories == ()
     assert engine.effective_categories(profile, row) == ("overseas",)
-    assert state.services["daily_plan"].areas["overseas"].discount == 1_461
+    assert state.services["daily_plan"].areas["overseas"].discount == 1_493
 
 
 def test_hand_classified_overseas_merchant_keeps_the_users_area():
@@ -377,7 +383,7 @@ def test_hand_classified_overseas_merchant_keeps_the_users_area():
 
     assert engine.effective_categories(profile, row) == ("online_shopping",)
     areas = state.services["daily_plan"].areas
-    assert areas["online_shopping"].discount == 2_923
+    assert areas["online_shopping"].discount == 2_986
     assert areas["overseas"].discount == 0
 
 
@@ -388,7 +394,8 @@ def test_foreign_transaction_uses_the_converted_won_amount():
         profile,
         [
             previous_spend(),
-            # 20.88 USD at the fallback 1,400 won/USD is 29,232 won.
+            # 20.88 USD at the fallback 1,400 won/USD is 29,232 won, or 29,869
+            # won with the card's 2.18% spread and fees.
             tx(
                 20.88,
                 at(2),
@@ -402,11 +409,11 @@ def test_foreign_transaction_uses_the_converted_won_amount():
     )
 
     overseas = state.services["daily_plan"].areas["overseas"]
-    assert overseas.used_spend == 29_232
+    assert overseas.used_spend == 29_869
     # A foreign charge is settled by the overseas area (5%), not by the cafe
     # rate of the daytime window the same merchant would earn at home.
-    assert state.month_benefit == 1_461
-    assert state.services["daily_plan"].remaining == 25_000 - 1_461
+    assert state.month_benefit == 1_493
+    assert state.services["daily_plan"].remaining == 25_000 - 1_493
 
 
 def test_foreign_transaction_stored_without_a_rate_is_valued_lazily():
@@ -424,7 +431,7 @@ def test_foreign_transaction_stored_without_a_rate_is_valued_lazily():
 
     state = engine.evaluate(profile, [previous_spend(), legacy], NOW)
 
-    assert legacy.won_amount == round(12_205 * 9.30)
+    assert legacy.won_amount == 115_981
     overseas = state.services["daily_plan"].areas["overseas"]
     assert overseas.used_spend == legacy.won_amount
 
@@ -466,7 +473,7 @@ def test_foreign_cancellation_restores_the_converted_limit():
         country="LU",
     )
     state = engine.evaluate(profile, [previous_spend(), original], NOW)
-    assert state.month_benefit == 1_461
+    assert state.month_benefit == 1_493
 
     cancel = tx(
         20.88,
@@ -492,7 +499,8 @@ def test_foreign_amount_counts_toward_previous_spend_in_won():
         profile,
         [
             previous_spend(500_000),
-            # 1,000 USD is 1,400,000 won at the fallback rate, so the combined
+            # 1,000 USD is 1,400,000 won at the fallback rate, or 1,430,520 won
+            # with the card's 2.18% spread and fees, so the combined
             # previous-month spend reaches the 1,800,000 won tier.
             tx(
                 1_000,
@@ -506,7 +514,7 @@ def test_foreign_amount_counts_toward_previous_spend_in_won():
         NOW,
     )
 
-    assert state.previous_month_spend == 1_900_000
+    assert state.previous_month_spend == 1_930_520
     assert state.tier_min_spend == 1_800_000
 
 
@@ -847,10 +855,10 @@ def test_overseas_and_hospital_earn_their_own_area_on_the_same_day():
     state = engine.evaluate(profile, [previous_spend(), overseas, hospital], now)
 
     areas = state.services["daily_plan"].areas
-    assert areas["overseas"].discount == 1_461
+    assert areas["overseas"].discount == 1_493
     assert areas["hospital"].discount == 435
     assert areas["hospital"].used_spend == 8_700
-    assert state.month_benefit == 1_896
+    assert state.month_benefit == 1_928
 
 
 def test_a_second_purchase_in_the_same_area_on_one_day_earns_nothing():
