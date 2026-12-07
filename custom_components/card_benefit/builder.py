@@ -115,7 +115,9 @@ def build_profile(
     if not detect:
         detect = presets.detect_keywords(brand)
 
-    services = data.get(CONF_SERVICES) or presets.SERVICES
+    services = presets.migrate_services(
+        data.get(CONF_SERVICES) or presets.SERVICES
+    )
     tiers = data.get(CONF_TIERS) or presets.TIERS
     exclusions = data.get(CONF_EXCLUSIONS) or presets.EXCLUSIONS
 

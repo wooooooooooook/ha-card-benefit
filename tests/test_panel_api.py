@@ -398,7 +398,7 @@ async def test_preview_shows_the_parsed_row_and_its_expected_benefit():
     assert payload["parsed"]["amount"] == 8_700
     assert payload["parsed"]["categories"] == ["hospital"]
     assert payload["quote"]["discount"] == 435
-    assert payload["quote"]["area"] == "living"
+    assert payload["quote"]["area"] == "hospital"
     # Nothing is stored until the user presses save.
     assert runtime.ledger("shinhan_0330") == []
 

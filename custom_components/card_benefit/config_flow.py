@@ -234,7 +234,9 @@ def _advanced_payload(data: dict[str, Any]) -> dict[str, Any]:
     """Return the editable advanced data of a subentry."""
     return {
         "tiers": data.get("tiers", presets.TIERS),
-        "services": data.get("services", presets.SERVICES),
+        "services": presets.migrate_services(
+            data.get("services", presets.SERVICES)
+        ),
         "exclusions": data.get("exclusions", presets.EXCLUSIONS),
         "category_overrides": data.get("category_overrides", {}),
     }

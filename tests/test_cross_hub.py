@@ -276,7 +276,7 @@ async def test_category_edit_from_other_hub_reaches_the_paying_card():
     state = runtime_a.state(CARD_A)
     assert state.services["time_plan"].used == 0
     assert state.services["daily_plan"].used == 835
-    assert runtime_a.benefit_index(CARD_A)[cafe.id]["area"] == "shopping"
+    assert runtime_a.benefit_index(CARD_A)[cafe.id]["area"] == "mart"
     assert runtime_b.state(CARD_B).services["daily_plan"].used == 835
 
     # The rules editor shows the mapping the other hub's card learned too.

@@ -69,17 +69,21 @@ def test_assignment_suggestion_matches_manual_benefit_gap():
     assert result["detected"] == 435
     assert result["difference"] == 65
     assert result["suggestions"]
-    matches = [
-        suggestion
-        for suggestion in result["suggestions"]
-        if suggestion["area"] == "living"
-    ]
-    assert matches
-    suggestion = matches[0]
-    assert suggestion["merchant"] == "알수없는가맹점"
-    assert "hospital" in suggestion["categories"]
-    assert suggestion["expected_discount"] == 65
-    assert suggestion["exact"] is True
+    # Every area of the Daily Plan that pays the same rate fills the same gap,
+    # so the list holds several candidates; the row and the amount are what the
+    # panel shows.
+    for suggestion in result["suggestions"]:
+        assert suggestion["merchant"] == "알수없는가맹점"
+        assert suggestion["expected_discount"] == 65
+        assert suggestion["exact"] is True
+
+    # Classifying the row as a hospital fills the gap in its own area, next to
+    # the 435 won the known hospital purchase already earned.
+    hospital_row = tx(1_300, at(4, 10), "알수없는가맹점", categories=("hospital",))
+    state = engine.evaluate(profile, [*transactions[:-1], hospital_row], NOW)
+    hospital = state.services["daily_plan"].areas["hospital"]
+    assert hospital.discount == 435 + 65
+    assert hospital.count_monthly == 2
 
 
 def test_missing_previous_spend_assumes_the_minimum_tier():
@@ -302,15 +306,15 @@ def test_overseas_approval_earns_the_overseas_area_benefit():
     state = engine.evaluate(profile, [previous_spend(), row], now)
 
     # 20.88 USD at the fallback 1,400 won/USD is 29,232 won.
-    living = state.services["daily_plan"].areas["living"]
-    assert living.used_spend == 29_232
-    assert living.discount == 1_461
+    overseas = state.services["daily_plan"].areas["overseas"]
+    assert overseas.used_spend == 29_232
+    assert overseas.discount == 1_461
     assert state.month_benefit == 1_461
     area = next(
         item for item in state.discounts if item["transaction_id"] == row.id
     )
     assert area["service"] == "daily_plan"
-    assert area["area"] == "living"
+    assert area["area"] == "overseas"
 
 
 def test_overseas_approval_uses_the_fetched_rate_for_the_benefit():
@@ -329,7 +333,7 @@ def test_overseas_approval_uses_the_fetched_rate_for_the_benefit():
         profile, [previous_spend(), row], datetime(2026, 12, 7, 1, 0, tzinfo=KST)
     )
 
-    assert state.services["daily_plan"].areas["living"].discount == 1_377
+    assert state.services["daily_plan"].areas["overseas"].discount == 1_377
 
 
 def test_overseas_approval_stored_before_the_rule_still_earns_it():
@@ -351,7 +355,7 @@ def test_overseas_approval_stored_before_the_rule_still_earns_it():
 
     assert row.categories == ()
     assert engine.effective_categories(profile, row) == ("overseas",)
-    assert state.services["daily_plan"].areas["living"].discount == 1_461
+    assert state.services["daily_plan"].areas["overseas"].discount == 1_461
 
 
 def test_hand_classified_overseas_merchant_keeps_the_users_area():
@@ -373,8 +377,8 @@ def test_hand_classified_overseas_merchant_keeps_the_users_area():
 
     assert engine.effective_categories(profile, row) == ("online_shopping",)
     areas = state.services["daily_plan"].areas
-    assert areas["shopping"].discount == 2_923
-    assert areas["living"].discount == 0
+    assert areas["online_shopping"].discount == 2_923
+    assert areas["overseas"].discount == 0
 
 
 def test_foreign_transaction_uses_the_converted_won_amount():
@@ -635,9 +639,9 @@ def test_manual_benefit_reduces_remaining_and_spendable():
     assert daily_plan.discount == 1_615
     assert daily_plan.used == 1_615
     assert daily_plan.remaining == 23_385
-    # The service uses its best area rate (10%), the living area its own 5%.
+    # The service uses its best area rate (10%), the overseas area its own 5%.
     assert daily_plan.spendable == pytest.approx(233_850)
-    assert daily_plan.areas["living"].spendable == pytest.approx(467_700)
+    assert daily_plan.areas["overseas"].spendable == pytest.approx(467_700)
     assert state.month_benefit == 1_615
     assert state.month_benefit_remaining == 48_385
 
@@ -675,7 +679,7 @@ def test_manual_benefit_is_clamped_to_the_service_limit():
     assert daily_plan.used == 25_000
     assert daily_plan.remaining == 0
     assert daily_plan.spendable == 0
-    assert daily_plan.areas["living"].spendable == 0
+    assert daily_plan.areas["overseas"].spendable == 0
     assert state.month_benefit == 25_000
 
 
@@ -737,7 +741,7 @@ def test_service_remaining_is_capped_by_the_monthly_cap():
     assert daily_plan.limit == 25_000
     assert daily_plan.remaining == 4_565
     assert daily_plan.spendable == pytest.approx(45_650)
-    assert daily_plan.areas["living"].spendable == pytest.approx(91_300)
+    assert daily_plan.areas["overseas"].spendable == pytest.approx(91_300)
     # A service that has not spent anything is capped as well.
     assert state.services["time_plan"].remaining == 4_565
     assert state.services["time_plan"].spendable == pytest.approx(45_650)
@@ -781,7 +785,7 @@ def test_exhausted_monthly_cap_zeroes_every_service():
     daily_plan = state.services["daily_plan"]
     assert daily_plan.remaining == 0
     assert daily_plan.spendable == 0
-    assert daily_plan.areas["living"].spendable == 0
+    assert daily_plan.areas["overseas"].spendable == 0
     assert state.services["movie"].remaining == 0
 
 
@@ -823,3 +827,235 @@ def test_quote_remaining_includes_the_manual_benefit():
     assert result["discount"] == 2_000
     assert result["remaining"] == 25_000 - 1_615 - 2_000
     assert result["spendable"] == pytest.approx(213_850)
+
+
+def test_overseas_and_hospital_earn_their_own_area_on_the_same_day():
+    """A hospital visit still earns 5% after an overseas purchase that day.
+
+    The official table counts 해외 and 병원·약국 separately, so the overseas
+    approval of the morning no longer uses up the hospital area's daily count.
+    """
+    profile = make_profile()
+    overseas = stored(
+        SAMPLE_SHINHAN_FOREIGN_USD, datetime(2026, 12, 7, 0, 10, tzinfo=KST)
+    )
+    hospital = tx(8_700, datetime(2026, 12, 7, 17, 34, tzinfo=KST), "서울아동병원")
+    now = datetime(2026, 12, 7, 18, 0, tzinfo=KST)
+
+    state = engine.evaluate(profile, [previous_spend(), overseas, hospital], now)
+
+    areas = state.services["daily_plan"].areas
+    assert areas["overseas"].discount == 1_461
+    assert areas["hospital"].discount == 435
+    assert areas["hospital"].used_spend == 8_700
+    assert state.month_benefit == 1_896
+
+
+def test_a_second_purchase_in_the_same_area_on_one_day_earns_nothing():
+    """The daily count is one per area, not one per purchase."""
+    profile = make_profile()
+    first = tx(8_700, at(7, 16), "서울아동병원", id="first")
+    second = tx(12_000, at(7, 18), "연세약국", id="second")
+    now = datetime(2026, 12, 7, 20, 0, tzinfo=KST)
+
+    state = engine.evaluate(profile, [previous_spend(), first, second], now)
+
+    hospital = state.services["daily_plan"].areas["hospital"]
+    assert hospital.discount == 435
+    assert hospital.count_daily == 1
+    assert hospital.remaining_daily == 0
+    skipped = {item["id"]: item["reason"] for item in state.skipped}
+    assert skipped["second"] == "일 할인 횟수 초과"
+
+
+def test_the_sixth_purchase_in_an_area_this_month_earns_nothing():
+    """An area pays five times a month, so the sixth purchase is over."""
+    profile = make_profile()
+    rows = [
+        tx(8_700, at(day, 16), "서울아동병원", id=f"hospital-{day}")
+        for day in range(2, 8)
+    ]
+    now = datetime(2026, 12, 8, 10, 0, tzinfo=KST)
+
+    state = engine.evaluate(profile, [previous_spend(), *rows], now)
+
+    hospital = state.services["daily_plan"].areas["hospital"]
+    assert hospital.count_monthly == 5
+    assert hospital.remaining_monthly == 0
+    assert hospital.discount == 435 * 5
+    skipped = {item["id"]: item["reason"] for item in state.skipped}
+    assert skipped["hospital-7"] == "월 할인 횟수 초과"
+
+
+def test_each_shopping_area_counts_separately():
+    """마트·온라인쇼핑·아울렛·잡화 each get their own daily count."""
+    profile = make_profile()
+    rows = [
+        tx(30_000, at(4, 10), "이마트", id="mart"),
+        tx(20_000, at(4, 11), "쿠팡", id="online"),
+        tx(15_000, at(4, 12), "신세계사이먼 프리미엄아울렛", id="outlet"),
+        tx(9_000, at(4, 13), "다이소", id="accessories"),
+    ]
+
+    state = engine.evaluate(profile, [previous_spend(), *rows], NOW)
+
+    areas = state.services["daily_plan"].areas
+    assert areas["mart"].discount == 3_000
+    assert areas["online_shopping"].discount == 2_000
+    assert areas["outlet"].discount == 1_500
+    assert areas["accessories"].discount == 900
+    assert state.month_benefit == 7_400
+
+
+def test_each_move_area_counts_separately_and_lpg_is_excluded():
+    """주유·주차 count on their own, and an LPG charge earns nothing."""
+    profile = make_profile()
+    rows = [
+        tx(40_000, at(4, 10), "SK에너지 셀프주유소", id="fuel"),
+        tx(5_000, at(4, 11), "하이파킹 주차장", id="parking"),
+        tx(30_000, at(4, 12), "SK에너지 LPG충전소", id="lpg"),
+    ]
+
+    state = engine.evaluate(profile, [previous_spend(), *rows], NOW)
+
+    areas = state.services["daily_plan"].areas
+    assert areas["fuel"].discount == 2_000
+    assert areas["parking"].discount == 250
+    assert areas["fuel"].used_spend == 40_000
+    skipped = {item["id"]: item["reason"] for item in state.skipped}
+    assert skipped["lpg"] == "영역 미매칭"
+
+
+def test_utility_is_not_limited_but_telecom_is_once_a_month():
+    """공과금 has no count limit; 통신요금 pays once a month."""
+    profile = make_profile()
+    rows = [
+        tx(50_000, at(2, 10), "아파트관리비", tags={"auto_pay"}, id="rent"),
+        tx(40_000, at(3, 10), "도시가스", tags={"auto_pay"}, id="gas"),
+        tx(30_000, at(4, 10), "SKT 통신요금", tags={"auto_pay"}, id="skt"),
+        tx(30_000, at(5, 10), "KT 통신요금", tags={"auto_pay"}, id="kt"),
+    ]
+
+    state = engine.evaluate(profile, [previous_spend(), *rows], NOW)
+
+    areas = state.services["monthly_plan"].areas
+    # The Monthly Plan limit of 10,000 won is spent by the two bills before
+    # the phone bill, which still consumes its one monthly count.
+    assert areas["utility"].count_monthly == 2
+    assert areas["utility"].discount == 9_000
+    assert areas["telecom"].count_monthly == 1
+    assert areas["telecom"].discount == 1_000
+    skipped = {item["id"]: item["reason"] for item in state.skipped}
+    assert skipped["kt"] == "월 할인 횟수 초과"
+
+
+def legacy_services() -> list:
+    """Return the merged areas a card stored before v0.7.2."""
+    return [
+        {
+            "id": "daily_plan",
+            "name": "Daily Plan",
+            "areas": [
+                {
+                    "id": "shopping",
+                    "name": "쇼핑",
+                    "categories": ["mart", "online_shopping", "outlet", "accessories"],
+                    "rate": 0.10,
+                    "per_txn_cap": 50_000,
+                    "daily_count": 1,
+                    "monthly_count": 5,
+                    "channels": ["offline", "app"],
+                    "priority": 10,
+                },
+                {
+                    "id": "move",
+                    "name": "이동",
+                    "categories": ["fuel", "car_sharing", "parking", "taxi"],
+                    "rate": 0.05,
+                    "per_txn_cap": 50_000,
+                    "daily_count": 1,
+                    "monthly_count": 5,
+                    "channels": ["offline", "app"],
+                    "exclude_keywords": ["LPG"],
+                    "priority": 10,
+                },
+                {
+                    "id": "living",
+                    "name": "생활",
+                    "categories": ["overseas", "hospital", "salon", "bookstore"],
+                    "rate": 0.05,
+                    "per_txn_cap": 50_000,
+                    "daily_count": 1,
+                    "monthly_count": 5,
+                    "channels": ["offline", "app"],
+                    "priority": 10,
+                },
+            ],
+        },
+        {
+            "id": "monthly_plan",
+            "name": "Monthly Plan",
+            "areas": [
+                {
+                    "id": "utility",
+                    "name": "공과금",
+                    "categories": ["utility", "telecom"],
+                    "rate": 0.10,
+                    "per_txn_cap": 50_000,
+                    "monthly_count": 1,
+                    "channels": ["auto_pay"],
+                    "priority": 20,
+                },
+            ],
+        },
+    ]
+
+
+def test_a_card_stored_with_the_merged_areas_is_split_on_load():
+    """An existing card picks up the split areas without being re-added."""
+    profile = make_profile(services=legacy_services())
+
+    daily = next(service for service in profile.services if service.id == "daily_plan")
+    assert {area.id for area in daily.areas} == {
+        "mart",
+        "online_shopping",
+        "outlet",
+        "accessories",
+        "fuel",
+        "car_sharing",
+        "parking",
+        "taxi",
+        "overseas",
+        "hospital",
+        "salon",
+        "bookstore",
+    }
+    monthly = next(
+        service for service in profile.services if service.id == "monthly_plan"
+    )
+    by_id = {area.id: area for area in monthly.areas}
+    assert set(by_id) == {"utility", "telecom"}
+    assert by_id["utility"].monthly_count is None
+    assert by_id["telecom"].monthly_count == 1
+
+    overseas = stored(
+        SAMPLE_SHINHAN_FOREIGN_USD, datetime(2026, 12, 7, 0, 10, tzinfo=KST)
+    )
+    hospital = tx(8_700, datetime(2026, 12, 7, 17, 34, tzinfo=KST), "서울아동병원")
+    state = engine.evaluate(
+        profile,
+        [previous_spend(), overseas, hospital],
+        datetime(2026, 12, 7, 18, 0, tzinfo=KST),
+    )
+    assert state.services["daily_plan"].areas["hospital"].discount == 435
+
+
+def test_an_area_the_owner_changed_is_left_alone():
+    """Only the exact merged grouping the preset shipped is migrated."""
+    services = legacy_services()
+    services[0]["areas"][2]["categories"].append("cafe")
+    profile = make_profile(services=services)
+
+    daily = next(service for service in profile.services if service.id == "daily_plan")
+    assert "living" in {area.id for area in daily.areas}
+    assert "hospital" not in {area.id for area in daily.areas}
