@@ -8,7 +8,7 @@ from collections.abc import Iterable, Mapping
 from datetime import date, datetime, time, tzinfo
 from typing import Any
 
-from . import categories, exchange, presets
+from . import categories, channels, exchange, presets
 from .models import ParsedMessage
 
 _WHITESPACE = re.compile(r"[ \t\u00a0\u200b]+")
@@ -247,6 +247,10 @@ def parse_message(
         merchant=merchant,
         overrides=overrides,
     )
+    # The message never states the channel, so the merchant, the categories and
+    # the wording decide between an in-app delivery order, an automatic bill
+    # payment, a smart order and a plain store purchase.
+    channel = channels.infer(merchant, resolved, raw)
 
     # A foreign amount is kept as it arrived and priced in won right here, so
     # the stored transaction carries the applied rate and never needs the
@@ -272,6 +276,7 @@ def parse_message(
         occurred_at=occurred_at,
         cumulative=cumulative,
         categories=resolved,
+        channel=channel,
         error=error,
     )
 

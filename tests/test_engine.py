@@ -229,23 +229,23 @@ def test_time_window_is_enforced():
     assert any("영역 미매칭" in item["reason"] for item in state.skipped)
 
 
-def test_channel_is_enforced():
-    """Delivery discounts need an in-app payment."""
+def test_channel_is_enforced_and_inferred_from_the_merchant():
+    """A delivery order is an in-app payment unless the owner says otherwise."""
     profile = make_profile()
-    offline = engine.evaluate(
+    inferred = engine.evaluate(
         profile, [previous_spend(), tx(20_000, at(2, 19), "배달의민족")], NOW
     )
-    in_app = engine.evaluate(
+    chosen_offline = engine.evaluate(
         profile,
-        [
-            previous_spend(),
-            tx(20_000, at(2, 19), "배달의민족", tags={"inapp"}),
-        ],
+        [previous_spend(), tx(20_000, at(2, 19), "배달의민족", tags={"offline"})],
         NOW,
     )
 
-    assert offline.month_benefit == 0
-    assert in_app.month_benefit == 1_000
+    # The merchant is a delivery app, so the row is counted in-app without a
+    # tag, while an explicit offline choice keeps earning nothing.
+    assert inferred.month_benefit == 1_000
+    assert inferred.discounts[0]["area"] == "delivery"
+    assert chosen_offline.month_benefit == 0
 
 
 def test_tax_is_excluded_from_spend_and_discount():
@@ -401,11 +401,12 @@ def test_foreign_transaction_uses_the_converted_won_amount():
         NOW,
     )
 
-    cafe = state.services["time_plan"].areas["cafe"]
-    assert cafe.used_spend == 29_232
-    # The cafe benefit is 10% of the first 10,000 won of the purchase.
-    assert state.month_benefit == 1_000
-    assert state.services["time_plan"].remaining == 10_000 - 1_000
+    overseas = state.services["daily_plan"].areas["overseas"]
+    assert overseas.used_spend == 29_232
+    # A foreign charge is settled by the overseas area (5%), not by the cafe
+    # rate of the daytime window the same merchant would earn at home.
+    assert state.month_benefit == 1_461
+    assert state.services["daily_plan"].remaining == 25_000 - 1_461
 
 
 def test_foreign_transaction_stored_without_a_rate_is_valued_lazily():
@@ -424,7 +425,8 @@ def test_foreign_transaction_stored_without_a_rate_is_valued_lazily():
     state = engine.evaluate(profile, [previous_spend(), legacy], NOW)
 
     assert legacy.won_amount == round(12_205 * 9.30)
-    assert state.services["time_plan"].areas["cafe"].used_spend == legacy.won_amount
+    overseas = state.services["daily_plan"].areas["overseas"]
+    assert overseas.used_spend == legacy.won_amount
 
 
 def test_foreign_currency_without_a_rate_is_skipped_not_guessed():
@@ -464,7 +466,7 @@ def test_foreign_cancellation_restores_the_converted_limit():
         country="LU",
     )
     state = engine.evaluate(profile, [previous_spend(), original], NOW)
-    assert state.month_benefit == 1_000
+    assert state.month_benefit == 1_461
 
     cancel = tx(
         20.88,
@@ -479,7 +481,7 @@ def test_foreign_cancellation_restores_the_converted_limit():
 
     assert original.cancelled is True
     assert state.month_benefit == 0
-    assert state.services["time_plan"].areas["cafe"].used_spend == 0
+    assert state.services["daily_plan"].areas["overseas"].used_spend == 0
 
 
 def test_foreign_amount_counts_toward_previous_spend_in_won():

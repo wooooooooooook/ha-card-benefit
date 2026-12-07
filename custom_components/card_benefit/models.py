@@ -6,19 +6,23 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, tzinfo
 from typing import Any
 
-from . import exchange
+from . import channels, exchange
 
-CHANNEL_OFFLINE = "offline"
-CHANNEL_APP = "app"
-CHANNEL_SMART_ORDER = "smart_order"
-CHANNEL_INAPP = "inapp"
-CHANNEL_AUTO_PAY = "auto_pay"
+CHANNEL_OFFLINE = channels.CHANNEL_OFFLINE
+CHANNEL_APP = channels.CHANNEL_APP
+CHANNEL_SMART_ORDER = channels.CHANNEL_SMART_ORDER
+CHANNEL_INAPP = channels.CHANNEL_INAPP
+CHANNEL_AUTO_PAY = channels.CHANNEL_AUTO_PAY
 
+# A stored tag is an explicit choice of the owner, so it is read before the
+# inferred default. "offline" is kept as a tag too: picking the offline store
+# in the panel has to survive the inference that would otherwise add in-app.
 _CHANNEL_TAGS = (
     CHANNEL_AUTO_PAY,
     CHANNEL_INAPP,
     CHANNEL_SMART_ORDER,
     CHANNEL_APP,
+    CHANNEL_OFFLINE,
 )
 
 
@@ -45,6 +49,9 @@ class ParsedMessage:
     occurred_at: datetime | None = None
     cumulative: float | None = None
     categories: tuple[str, ...] = ()
+    # The channel inferred from the message; a channel the owner picked is
+    # stored as a tag on the transaction instead.
+    channel: str | None = None
     error: str | None = None
 
     @property
@@ -72,6 +79,7 @@ class ParsedMessage:
             "cumulative": self.cumulative,
             "categories": list(self.categories),
             "occurred_at": self.occurred_at.isoformat() if self.occurred_at else None,
+            "channel": self.channel,
             "error": self.error,
         }
 
@@ -108,11 +116,19 @@ class Transaction:
 
     @property
     def channel(self) -> str:
-        """Return the payment channel tag, defaulting to the offline store."""
+        """Return the payment channel of the purchase.
+
+        A channel tag is an explicit choice and is used as it is. Without one
+        the channel is inferred from the merchant, the categories and the raw
+        message, and a purchase that fits none of them is a store purchase.
+        """
         for tag in _CHANNEL_TAGS:
             if tag in self.tags:
                 return tag
-        return CHANNEL_OFFLINE
+        return (
+            channels.infer(self.merchant, self.categories, self.raw)
+            or CHANNEL_OFFLINE
+        )
 
     @property
     def counts_discount(self) -> bool:
@@ -140,6 +156,7 @@ class Transaction:
             "occurred_at": self.occurred_at.isoformat(),
             "amount": self.amount,
             "merchant": self.merchant,
+            "channel": self.channel,
             "card_slug": self.card_slug,
             "brand": self.brand,
             "card_ref": self.card_ref,
@@ -212,12 +229,16 @@ class Area:
     priority: int = 0
 
     def time_allowed(self, local_time: time) -> bool:
-        """Return True when the area schedule covers the given time."""
+        """Return True when the area schedule covers the given time.
+
+        The official table writes a window as "07시 00분부터 15시 00분까지", so
+        a purchase at the closing minute still belongs to the window.
+        """
         if self.start is None or self.end is None:
             return True
         if self.start <= self.end:
-            return self.start <= local_time < self.end
-        return local_time >= self.start or local_time < self.end
+            return self.start <= local_time <= self.end
+        return local_time >= self.start or local_time <= self.end
 
     def weekday_allowed(self, weekday: int) -> bool:
         """Return True when the area applies on the given weekday."""
