@@ -36,9 +36,9 @@ parse_message:
 tag_transaction:
   name: 거래 태그 지정
   description: >-
-    SMS로 판별할 수 없는 채널·무이자할부·포인트 사용·프로모션 여부를 거래에
-    표시합니다 (offline, app, smart_order, inapp, auto_pay, interest_free,
-    point_use, promo).
+    SMS로 판별할 수 없는 채널·무이자할부·포인트 사용·프로모션·혜택 제외 여부를
+    거래에 표시합니다 (offline, app, smart_order, inapp, auto_pay,
+    interest_free, point_use, promo, no_benefit).
   fields:
     card:
       name: 카드
@@ -232,7 +232,9 @@ add_transaction:
             - auto_pay
     tags:
       name: 태그
-      description: 무이자할부·포인트 사용·프로모션 여부.
+      description: >-
+        무이자할부·포인트 사용·프로모션·혜택 제외(no_benefit) 여부. 혜택 제외는
+        전월 실적에는 합산되고 할인·횟수·Plan Day는 쓰지 않습니다.
       required: false
       selector:
         text:
@@ -359,6 +361,15 @@ quote:
           step: 0.01
           mode: box
           unit_of_measurement: "%"
+    no_benefit:
+      name: 혜택 제외
+      description: >-
+        켜면 이 결제가 할인·횟수·Plan Day를 쓰지 않는 것으로 조회합니다(전월
+        실적에는 그대로 합산). 실제 거래에 적용하려면 거래 태그로 no_benefit을
+        넣으세요.
+      required: false
+      selector:
+        boolean:
     channel:
       name: 채널
       description: 오프라인/앱/스마트오더/인앱/자동납부. 비우면 가맹점·카테고리로 자동 추정.

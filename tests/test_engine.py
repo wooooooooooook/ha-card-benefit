@@ -1069,3 +1069,79 @@ def test_an_area_the_owner_changed_is_left_alone():
     daily = next(service for service in profile.services if service.id == "daily_plan")
     assert "living" in {area.id for area in daily.areas}
     assert "hospital" not in {area.id for area in daily.areas}
+
+
+def test_a_no_benefit_purchase_counts_toward_spend_but_earns_nothing():
+    """Marking a purchase 혜택 제외 keeps the spend and drops only the benefit."""
+    profile = make_profile()
+    # The excluded purchase still counts toward the previous-month tier.
+    excluded_last_month = tx(
+        100_000,
+        at(20, 12, month=11),
+        "이마트",
+        tags={"no_benefit"},
+    )
+    excluded_today = tx(30_000, at(2, 12), "이마트", tags={"no_benefit"})
+    earned = tx(30_000, at(3, 12), "이마트")
+
+    state = engine.evaluate(
+        profile, [previous_spend(), excluded_last_month, excluded_today, earned], NOW
+    )
+
+    assert state.previous_month_spend == 1_000_000
+    # The previous-month row is outside this period's evaluation, so only this
+    # month's excluded purchase shows up in the skip list.
+    assert [
+        item["id"]
+        for item in state.skipped
+        if item["reason"] == "혜택 제외 (직접 지정)"
+    ] == [excluded_today.id]
+    mart = state.services["daily_plan"].areas["mart"]
+    # Only the later purchase earns; the excluded one used no count.
+    assert mart.discount == 3_000
+    assert mart.count_monthly == 1
+    assert state.month_benefit == 3_000
+
+
+def test_a_no_benefit_purchase_keeps_the_plan_day_chance():
+    """An excluded Plan Day purchase must not spend the day's doubled rate."""
+    profile = make_profile()
+    excluded = tx(5_000, at(1, 8), "스타벅스", tags={"no_benefit"})
+    real = tx(5_000, at(1, 12), "김밥천국")
+
+    state = engine.evaluate(profile, [previous_spend(400_000), excluded, real], NOW)
+
+    assert state.month_benefit == 1_000
+    entry = next(
+        item for item in state.discounts if item["transaction_id"] == real.id
+    )
+    assert entry["plan_day"] is True
+    assert entry["rate"] == pytest.approx(0.2)
+
+
+def test_a_no_benefit_purchase_uses_no_daily_count():
+    """The excluded cafe purchase leaves the area's one daily use free."""
+    profile = make_profile()
+    excluded = tx(5_000, at(2, 8), "스타벅스", tags={"no_benefit"})
+    real = tx(5_000, at(2, 9), "스타벅스")
+
+    state = engine.evaluate(profile, [previous_spend(), excluded, real], NOW)
+
+    cafe = state.services["time_plan"].areas["cafe"]
+    # The excluded purchase did not use the area's one daily count, so the
+    # later purchase still earns instead of being skipped as over the count.
+    assert cafe.discount == 500
+    assert cafe.count_monthly == 1
+    assert state.month_benefit == 500
+
+
+def test_a_quote_of_an_excluded_purchase_returns_nothing():
+    """The quote reports that an excluded purchase would earn nothing."""
+    profile = make_profile()
+    candidate = tx(20_000, at(5, 12), "이마트", id="candidate", tags={"no_benefit"})
+
+    result = engine.quote(profile, [previous_spend()], candidate, NOW)
+
+    assert result["eligible"] is False
+    assert result["no_benefit"] is True
+    assert "혜택 제외" in result["reason"]

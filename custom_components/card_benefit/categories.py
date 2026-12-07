@@ -195,6 +195,10 @@ DEFAULT_EXCLUDES: dict[str, tuple[str, ...]] = {
         "쿠팡와우",
         "쿠팡 와우",
         "멤버십",
+        # 토스 쇼핑 is not one of the five stores the card pays for, so it must
+        # not fall into the online shopping area by accident.
+        "토스쇼핑",
+        "토스 쇼핑",
     ),
     "telecom": (
         "알뜰폰",

@@ -6,7 +6,7 @@ from typing import Final
 
 DOMAIN: Final = "card_benefit"
 NAME: Final = "Card Benefit"
-VERSION: Final = "0.7.5"
+VERSION: Final = "0.7.6"
 
 PLATFORMS: Final = ["sensor", "text", "number"]
 
@@ -45,6 +45,10 @@ CONF_SERVICES: Final = "services"
 CONF_EXCLUSIONS: Final = "exclusions"
 CONF_CATEGORY_OVERRIDES: Final = "category_overrides"
 CONF_ADVANCED: Final = "advanced"
+
+# A transaction tag (also a panel flag): the purchase counts toward spend but
+# earns nothing, so it uses no daily/monthly count and no Plan Day chance.
+TAG_NO_BENEFIT: Final = "no_benefit"
 
 # Shinhan's overseas conversion: 전신환매도율 spread ~1.0% + brand fee (Master
 # 1.0% / Visa 1.1%) + overseas service fee 0.18%. Each card can override it

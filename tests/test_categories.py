@@ -65,3 +65,11 @@ def test_hand_classified_merchant_keeps_its_category():
         "www.aliexp", {"overseas": ["WWW.ALIEXP"]}
     )
     assert not categories.manually_classified("www.aliexp", {})
+
+
+def test_toss_shopping_is_not_online_shopping():
+    """토스 쇼핑 is not one of the stores the online shopping area pays for."""
+    assert categories.resolve("토스 쇼핑") == ()
+    assert categories.resolve("토스쇼핑") == ()
+    # The stores the table pays for keep their category.
+    assert categories.resolve("쿠팡") == ("online_shopping",)

@@ -62,6 +62,7 @@ from .const import (
     EVENT_TRANSACTION,
     PLATFORMS,
     SUBENTRY_TYPE_CARD,
+    TAG_NO_BENEFIT,
     UNPARSED_LOG_LIMIT,
     VERSION,
 )
@@ -78,7 +79,7 @@ CHANNELS = ["offline", "app", "smart_order", "inapp", "auto_pay"]
 # "offline" is a channel the owner can pick as explicitly as the others, so it
 # is stored as a tag and beats the channel inferred from the merchant.
 CHANNEL_TAGS = frozenset(CHANNELS)
-FLAG_TAGS = frozenset({"interest_free", "point_use", "promo"})
+FLAG_TAGS = frozenset({"interest_free", "point_use", "promo", TAG_NO_BENEFIT})
 
 PARSE_MESSAGE_SCHEMA = CARD_SCHEMA.extend(
     {
@@ -132,6 +133,7 @@ QUOTE_SCHEMA = CARD_SCHEMA.extend(
         vol.Optional("foreign"): cv.boolean,
         vol.Optional("krw_amount"): vol.Coerce(float),
         vol.Optional("markup_pct"): vol.Coerce(float),
+        vol.Optional("no_benefit"): cv.boolean,
     }
 )
 
@@ -1559,6 +1561,8 @@ class CardBenefitRuntime(CardLookup):
         # A given channel is an explicit choice; without one the candidate is
         # judged with the channel its merchant implies, like a stored row.
         tags = {channel} if channel in CHANNELS else set()
+        if kwargs.get("no_benefit"):
+            tags.add(TAG_NO_BENEFIT)
         candidate = Transaction(
             id=f"quote-{slug}",
             occurred_at=at,
@@ -2305,6 +2309,7 @@ async def _ws_quote(hass: HomeAssistant, connection, msg: dict[str, Any]) -> Non
             foreign=msg.get("foreign"),
             krw_amount=msg.get("krw_amount"),
             markup_pct=msg.get("markup_pct"),
+            no_benefit=msg.get("no_benefit"),
         )
     except HomeAssistantError as err:
         connection.send_error(msg["id"], "invalid_quote", str(err))
@@ -2543,6 +2548,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             foreign=call.data.get("foreign"),
             krw_amount=call.data.get("krw_amount"),
             markup_pct=call.data.get("markup_pct"),
+            no_benefit=call.data.get("no_benefit"),
         )
 
     async def _test_template(call: ServiceCall) -> dict[str, Any]:
