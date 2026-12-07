@@ -96,6 +96,25 @@ def test_foreign_amount_shows_the_converted_won_value():
     assert won == "8700원"
 
 
+def test_category_lists_follow_korean_order():
+    """Every category list is rendered in 가나다 order of the label."""
+    context = _context()
+    order = context.eval(
+        "sortCategories(["
+        "{ id: 'transit', name: '대중교통' },"
+        "{ id: 'cafe', name: '카페' },"
+        "{ id: 'other', name: '기타' },"
+        "{ id: 'hospital', name: '병원·약국' },"
+        "{ id: 'movie', name: '영화' }"
+        "]).map((category) => category.name).join(',') "
+    )
+    assert order == "기타,대중교통,병원·약국,영화,카페"
+    # Plain labels (a transaction row's list) sort the same way.
+    assert context.eval("sortCategories(['카페', '기타', '마트']).join(',')") == (
+        "기타,마트,카페"
+    )
+
+
 def test_foreign_editor_shows_the_applied_rate():
     """The detail view explains which rate produced the won amount."""
     context = _context()

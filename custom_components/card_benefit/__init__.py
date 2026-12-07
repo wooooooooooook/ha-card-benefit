@@ -1747,9 +1747,10 @@ async def _ws_cards(hass: HomeAssistant, connection, msg: dict[str, Any]) -> Non
         {
             "cards": cards,
             "groups": groups,
+            # Every category list in the panel follows the Korean label order.
             "categories": [
                 {"id": key, "name": value}
-                for key, value in sorted(labels.items())
+                for key, value in categories.sorted_names(labels)
             ],
             "channels": CHANNELS,
             "flags": sorted(FLAG_TAGS),

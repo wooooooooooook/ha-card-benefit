@@ -45,6 +45,22 @@ function groupLeader(groups, slug) {
   return group ? group.slug : slug;
 }
 
+// Category lists are shown in Korean 가나다 order of their label. The panel
+// asks the backend for that order, but override ids and hand-typed categories
+// join the list afterwards, so every render sorts again.
+function sortCategories(categories) {
+  return [...(categories || [])].sort((a, b) =>
+    categoryLabel(a).localeCompare(categoryLabel(b), "ko")
+  );
+}
+
+function categoryLabel(category) {
+  if (category && typeof category === "object") {
+    return String(category.name ?? category.id ?? "");
+  }
+  return String(category ?? "");
+}
+
 function groupLabel(group) {
   if (!group) return "";
   const members = group.members || [];
@@ -147,7 +163,7 @@ class CardBenefitPanel extends HTMLElement {
       const data = await this._ws({ type: "card_benefit/cards" });
       this._cards = data.cards || [];
       this._groups = data.groups || [];
-      this._categories = data.categories || [];
+      this._categories = sortCategories(data.categories || []);
       if (!this._card) {
         this._card = this._groups.length
           ? this._groups[0].slug
@@ -257,6 +273,10 @@ class CardBenefitPanel extends HTMLElement {
   _categoryName(category) {
     const item = this._categories.find((entry) => entry.id === category);
     return item ? item.name : category;
+  }
+
+  _sortedCategories() {
+    return sortCategories(this._categories);
   }
 
   _channel(tx) {
@@ -433,9 +453,12 @@ class CardBenefitPanel extends HTMLElement {
             <span>${escapeHtml(item.area_name || item.area)} 영역</span>
             <strong>+${this._won(item.expected_discount)}</strong>
             <small>${escapeHtml(
-              (item.categories || [item.category])
+              sortCategories(
+                (item.categories || [item.category]).map((category) =>
+                  this._categoryName(category)
+                )
+              )
                 .slice(0, 3)
-                .map((category) => this._categoryName(category))
                 .join(" / ")
             )}${(item.categories || []).length > 3 ? " 외" : ""}</small>
             <small>${item.exact ? "차이 일치" : `남는 차이 ${this._signedWon(item.difference)}`}</small>
@@ -892,9 +915,9 @@ class CardBenefitPanel extends HTMLElement {
   }
 
   _renderRow(tx, shared) {
-    const categories = (tx.categories || [])
-      .map((category) => this._categoryName(category))
-      .join(", ");
+    const categories = sortCategories(
+      (tx.categories || []).map((category) => this._categoryName(category))
+    ).join(", ");
     const uncategorized = !(tx.categories || []).length;
     return `<tr data-id="${escapeHtml(tx.id)}"${
       uncategorized ? ' class="warn"' : ""
@@ -1389,7 +1412,7 @@ class CardBenefitPanel extends HTMLElement {
       )
       .join("");
 
-    const categoryInputs = this._categories
+    const categoryInputs = this._sortedCategories()
       .map(
         (category) =>
           `<label class="check"><input type="checkbox" data-category="${escapeHtml(
@@ -1525,7 +1548,7 @@ class CardBenefitPanel extends HTMLElement {
           }>${label}</label>`
       )
       .join("");
-    const categoryInputs = this._categories
+    const categoryInputs = this._sortedCategories()
       .map(
         (category) =>
           `<label class="check"><input type="checkbox" data-add-category="${escapeHtml(
@@ -1711,9 +1734,9 @@ class CardBenefitPanel extends HTMLElement {
     }
     const quote = preview.quote || null;
     const categories =
-      (parsed.categories || [])
-        .map((category) => this._categoryName(category))
-        .join(", ") || "미분류";
+      sortCategories(
+        (parsed.categories || []).map((category) => this._categoryName(category))
+      ).join(", ") || "미분류";
     let benefit = "예상 혜택 없음";
     if (quote) {
       benefit = quote.eligible
@@ -2312,7 +2335,7 @@ class CardBenefitPanel extends HTMLElement {
             const attrs = `data-s="${s}" data-a="${a}"`;
             const categoryChecks = this._checkedGroup(
               area.categories,
-              this._categories,
+              this._sortedCategories(),
               "area-category",
               attrs
             );
@@ -2416,7 +2439,7 @@ class CardBenefitPanel extends HTMLElement {
         );
         const categoryChecks = this._checkedGroup(
           rule.categories,
-          this._categories,
+          this._sortedCategories(),
           "exclusion-category",
           attrs
         );
@@ -2448,15 +2471,29 @@ class CardBenefitPanel extends HTMLElement {
       })
       .join("");
 
-    const overrideCategories = Array.from(
-      new Map(
-        [...this._categories, ...Object.keys(overrides).map((id) => ({ id, name: this._categoryName(id) }))].map(
-          (category) => [category.id, category]
-        )
-      ).values()
+    const overrideCategories = sortCategories(
+      Array.from(
+        new Map(
+          [
+            ...this._categories,
+            ...Object.keys(overrides).map((id) => ({
+              id,
+              name: this._categoryName(id),
+            })),
+          ].map((category) => [category.id, category])
+        ).values()
+      )
     );
-    const overrideBlocks = Object.entries(overrides)
-      .map(([category, targets], i) => {
+    const overrideBlocks = sortCategories(
+      Object.entries(overrides).map(([category, targets]) => ({
+        id: category,
+        name: this._categoryName(category),
+        targets,
+      }))
+    )
+      .map((entry, i) => {
+        const category = entry.id;
+        const targets = entry.targets;
         const options = overrideCategories
           .map(
             (item) =>
@@ -2467,7 +2504,7 @@ class CardBenefitPanel extends HTMLElement {
           .join("");
         const checks = this._checkedGroup(
           targets,
-          this._categories,
+          this._sortedCategories(),
           "override-category",
           `data-o="${i}"`
         );
@@ -2923,7 +2960,8 @@ class CardBenefitPanel extends HTMLElement {
         rules.exclusions.splice(i, 1);
         break;
       case "add-override": {
-        const category = this._categories.find(
+        // The first category in 가나다 order keeps the new block predictable.
+        const category = this._sortedCategories().find(
           (item) => !(item.id in (rules.category_overrides || {}))
         );
         if (!category) {
