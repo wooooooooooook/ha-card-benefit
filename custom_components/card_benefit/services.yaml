@@ -233,6 +233,18 @@ quote:
       required: false
       selector:
         datetime:
+    currency:
+      name: 통화
+      description: 해외 결제면 통화 코드(USD, JPY 등). 비우면 원화 결제.
+      required: false
+      selector:
+        text:
+    foreign:
+      name: 해외 결제
+      description: 해외 결제로 볼지 여부. 통화를 넣으면 자동으로 해외로 봅니다.
+      required: false
+      selector:
+        boolean:
     channel:
       name: 채널
       description: 오프라인/앱/스마트오더/인앱/자동납부. 비우면 가맹점·카테고리로 자동 추정.
