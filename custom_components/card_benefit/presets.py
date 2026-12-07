@@ -67,6 +67,30 @@ _SHINHAN_FOREIGN_LEGACY = (
     r"(?P<merchant>.+)$"
 )
 
+_SHINHAN_LABELED = (
+    # Labelled message layout used by the Shinhan app / card SMS: the whole
+    # approval header is inside one bracket and every field has a label.
+    # [신한카드(0330)승인] 김*욱 - 승인금액: 12,623원(일시불)
+    #   - 승인일시: 12/07 09:09 - 가맹점명: 비바리퍼블리카
+    #   - 누적금액: 631,799원 [신한카드 1544-7000]
+    r"^\s*(?:\[(?!\s*신한)[^\]]*\]\s*)*"
+    r"\[\s*신한(?:카드)?\s*"
+    r"\(\s*(?P<card_ref>[\d*]{3,4})\s*\)\s*"
+    r"(?P<action>승인취소|승인)\s*\]\s*"
+    r"(?P<holder>\S+?)\s*"
+    r"(?:-\s*)?승인금액\s*:\s*(?P<amount>[\d,]+)\s*원?\s*"
+    r"(?:\(\s*(?P<kind>일시불|할부|체크|(?:할부\s*)?(?P<installment>\d+)\s*개월[^)]*)\s*\))?\s*"
+    r"(?:-\s*)?(?:(?:승인|이용)일시\s*:\s*)?"
+    r"(?P<date>(?:\d{4}\s*/\s*)?\d{1,2}\s*/\s*\d{1,2})\s*"
+    r"(?P<time>\d{1,2}:\d{2})(?::\d{2})?\s*"
+    r"(?:-\s*)?(?:가맹점명?\s*:\s*)?"
+    r"(?P<merchant>.+?)"
+    r"(?:\s*-?\s*누적\s*금액\s*:\s*(?P<cumulative>[\d,]+)\s*원?)?"
+    r"(?:\s*\[[^\]]*\])?"
+    r"(?:\s*-\s*)?"
+    r"\s*$"
+)
+
 _GENERIC = (
     r"^\s*(?:\[[^\]]*\]\s*)*"
     r"(?P<brand>[가-힣A-Za-z0-9]+카드)\s*"
@@ -84,6 +108,7 @@ TEMPLATES: dict[str, dict[str, Any]] = {
     TEMPLATE_SHINHAN: {
         "name": "신한카드 (국내 승인/취소)",
         "pattern": _SHINHAN,
+        "extra_patterns": [_SHINHAN_LABELED],
     },
     TEMPLATE_SHINHAN_FOREIGN: {
         "name": "신한카드 (해외 승인)",

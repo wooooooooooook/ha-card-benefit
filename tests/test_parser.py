@@ -16,6 +16,7 @@ from tests.fixtures import (
     SAMPLE_SHINHAN_FOREIGN,
     SAMPLE_SHINHAN_FOREIGN_USD,
     SAMPLE_SHINHAN_FOREIGN_USD_CANCEL,
+    SAMPLE_SHINHAN_LABELED,
     SAMPLE_SHINHAN_OLD,
     SAMPLE_SHINHAN_TYPO,
 )
@@ -197,6 +198,87 @@ def test_foreign_dollar_cancellation_message():
     assert parsed.currency == "USD"
     assert parsed.krw_amount == 29_232
     assert parsed.cumulative == 616479
+
+
+def test_labelled_shinhan_message():
+    """The labelled app layout (bracketed header, `- 승인금액:` fields) parses."""
+    parsed = _parse(
+        SAMPLE_SHINHAN_LABELED,
+        posted_at=datetime(2026, 12, 7, 9, 15, tzinfo=KST),
+    )
+
+    assert parsed.ok
+    assert parsed.card_ref == "0330"
+    assert parsed.amount == 12623
+    assert parsed.currency == "KRW"
+    assert parsed.kind == "일시불"
+    assert parsed.installment_months is None
+    assert parsed.merchant == "비바리퍼블리카"
+    assert parsed.cumulative == 631799
+    assert parsed.cancelled is False
+    assert parsed.occurred_at == datetime(2026, 12, 7, 9, 9, tzinfo=KST)
+
+
+def test_labelled_message_without_commas_or_cumulative():
+    """Amount without commas and a missing 누적금액/footer still parse."""
+    parsed = _parse(
+        "[신한카드(0330)승인] 김*욱 - 승인금액: 12623원(일시불) - 승인일시: 12/07 09:09 "
+        "- 가맹점명: 비바리퍼블리카"
+    )
+
+    assert parsed.ok
+    assert parsed.amount == 12623
+    assert parsed.merchant == "비바리퍼블리카"
+    assert parsed.cumulative is None
+
+
+def test_labelled_message_keeps_merchant_without_cumulative_label():
+    """A footer and a dangling separator do not leak into the merchant."""
+    parsed = _parse(
+        "[신한카드(0330)승인] 김*욱 - 승인금액: 12,623원(일시불) - 승인일시: 12/07 09:09 "
+        "- 가맹점명: 비바리퍼블리카 - [신한카드 1544-7000]"
+    )
+
+    assert parsed.ok
+    assert parsed.merchant == "비바리퍼블리카"
+    assert parsed.cumulative is None
+
+
+def test_labelled_message_installment():
+    """An installment label records the months and the 할부 kind."""
+    parsed = _parse(
+        "[신한카드(0330)승인] 김*욱 - 승인금액: 300,000원(3개월 무이자) "
+        "- 승인일시: 12/07 09:09 - 가맹점명: 이마트 - 누적금액: 631,799원"
+    )
+
+    assert parsed.ok
+    assert parsed.kind == "할부"
+    assert parsed.installment_months == 3
+    assert parsed.merchant == "이마트"
+    assert parsed.cumulative == 631799
+    assert parsed.categories == ("mart",)
+
+
+def test_labelled_cancellation_with_year_and_seconds():
+    """A cancellation with a full year and seconds keeps every field."""
+    parsed = _parse(
+        "[Web발신][신한카드(0330)승인취소] 김*욱 - 승인금액: 12,623원(일시불) "
+        "- 승인일시: 2026/12/07 09:09:31 - 가맹점명: 비바리퍼블리카 "
+        "- 누적금액: 619,176원 [신한카드 1544-7000]"
+    )
+
+    assert parsed.ok
+    assert parsed.cancelled is True
+    assert parsed.amount == 12623
+    assert parsed.cumulative == 619176
+    assert parsed.occurred_at == datetime(2026, 12, 7, 9, 9, tzinfo=KST)
+
+
+def test_labelled_message_is_matched_by_the_card_profile():
+    """The detection keyword in the bracketed header is enough to claim it."""
+    profile = builder.build_profile(card_data(), KST)
+
+    assert builder.matches_card(profile, SAMPLE_SHINHAN_LABELED) is True
 
 
 def test_unrelated_message_does_not_match():

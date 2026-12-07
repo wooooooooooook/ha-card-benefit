@@ -12,7 +12,11 @@ from . import categories, exchange, presets
 from .models import ParsedMessage
 
 _WHITESPACE = re.compile(r"[ \t\u00a0\u200b]+")
-_CUMULATIVE = re.compile(r"누적\s*([\d,]+)\s*원?")
+_CUMULATIVE = re.compile(r"누적\s*(?:금액\s*)?:?\s*([\d,]+)\s*원?")
+# A labelled message can end with the issuer footer (e.g. `[신한카드 1544-7000]`)
+# or a dangling separator once the cumulative total is cut out.
+_TRAILING_FOOTER = re.compile(r"\s*\[[^\]]*\]\s*$")
+_TRAILING_SEPARATORS = re.compile(r"[\s\-–—·,|/]+$")
 _CURRENCIES = {
     "엔": "JPY",
     "JPY": "JPY",
@@ -73,18 +77,26 @@ def _parse_date(value: str | None, reference: datetime) -> date | None:
     numbers = re.findall(r"\d+", value)
     if len(numbers) < 2:
         return None
-    month, day = int(numbers[0]), int(numbers[1])
+
+    # A layout that prints the year keeps it; otherwise the year is inferred.
+    year: int | None = None
+    if len(numbers) >= 3 and len(numbers[0]) == 4:
+        year = int(numbers[0])
+        month, day = int(numbers[1]), int(numbers[2])
+    else:
+        month, day = int(numbers[0]), int(numbers[1])
     if not (1 <= month <= 12 and 1 <= day <= 31):
         return None
 
-    # Messages arrive immediately, so only the December/January boundary can
-    # cross a year. Older month mismatches are stale messages and keep the
-    # reference year.
-    year = reference.year
-    if reference.month == 1 and month == 12:
-        year -= 1
-    elif reference.month == 12 and month == 1:
-        year += 1
+    if year is None:
+        # Messages arrive immediately, so only the December/January boundary
+        # can cross a year. Older month mismatches are stale messages and keep
+        # the reference year.
+        year = reference.year
+        if reference.month == 1 and month == 12:
+            year -= 1
+        elif reference.month == 12 and month == 1:
+            year += 1
 
     try:
         return date(year, month, day)
@@ -99,6 +111,18 @@ def split_cumulative(text: str) -> tuple[str, float | None]:
         return text.strip(), None
     merchant = text[: match.start()].strip(" ,/|")
     return merchant, _number(match.group(1))
+
+
+def clean_merchant(value: str) -> str:
+    """Strip footer and separator noise a labelled layout leaves behind."""
+    merchant = value.strip()
+    for _ in range(2):
+        cleaned = _TRAILING_FOOTER.sub("", merchant)
+        cleaned = _TRAILING_SEPARATORS.sub("", cleaned)
+        if cleaned == merchant:
+            break
+        merchant = cleaned
+    return merchant
 
 
 def _currency(value: str | None) -> str:
@@ -184,6 +208,7 @@ def parse_message(
 
     merchant_raw = (data.get("merchant") or "").strip()
     merchant, cumulative = split_cumulative(merchant_raw)
+    merchant = clean_merchant(merchant)
     if not merchant:
         error = error or "missing_merchant"
 

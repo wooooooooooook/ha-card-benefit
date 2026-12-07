@@ -36,6 +36,13 @@ SAMPLE_SHINHAN_FOREIGN_USD = (
 SAMPLE_SHINHAN_FOREIGN_USD_CANCEL = (
     "신한(0330)해외승인취소 김*욱 20.88 달러 (LU)12/07 00:05 WWW.ALIEXP 누적616,479원"
 )
+# Labelled layout sent by the Shinhan app/SMS: the approval header is inside one
+# bracket and every field carries a label, with the issuer footer at the end.
+SAMPLE_SHINHAN_LABELED = (
+    "[신한카드(0330)승인] 김*욱 - 승인금액: 12,623원(일시불) "
+    "- 승인일시: 12/07 09:09 - 가맹점명: 비바리퍼블리카 "
+    "- 누적금액: 631,799원 [신한카드 1544-7000]"
+)
 
 
 def card_data(**overrides):
