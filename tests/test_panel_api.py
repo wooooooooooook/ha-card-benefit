@@ -570,3 +570,30 @@ async def test_a_preview_of_a_foreign_message_quotes_the_overseas_area():
     assert payload["quote"]["rate"] == pytest.approx(0.05)
     # 5.71 USD is 7,994 won at the fallback rate, so 5% is 399 won.
     assert payload["quote"]["discount"] == 399
+
+
+@pytest.mark.asyncio
+async def test_a_chosen_channel_replaces_the_inferred_one():
+    """Picking offline for a delivery order keeps it offline afterwards."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    slug = "shinhan_0330"
+
+    transaction = await runtime.async_add_manual_transaction(
+        slug,
+        amount=20_000,
+        merchant="배달의민족",
+        occurred_at=moment(7, 19),
+    )
+    # The merchant alone makes it an in-app delivery order.
+    assert transaction.channel == "inapp"
+    assert runtime.state(slug).month_benefit == 1_000
+
+    await runtime.async_update_transaction(
+        slug, transaction.id, channel="offline"
+    )
+
+    stored = next(item for item in runtime.ledger(slug) if item.id == transaction.id)
+    # The explicit choice is stored, so the inference does not bring in-app back.
+    assert stored.channel == "offline"
+    assert stored.tags == {"offline"}
+    assert runtime.state(slug).month_benefit == 0
