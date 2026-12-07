@@ -516,3 +516,57 @@ def test_unparsed_log_buffer_is_bounded_and_deduplicated():
     assert logs[-1]["id"] == "log-39"
     assert [entry["id"] for entry in logs].count("log-39") == 1
     assert logs[0]["id"] == "log-10"
+
+
+@pytest.mark.asyncio
+async def test_a_foreign_quote_uses_the_overseas_area():
+    """A quote of a purchase abroad shows 해외 5%, not the cafe rate."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    connection = Connection()
+
+    await _ws_quote(
+        hass,
+        connection,
+        {
+            "id": 12,
+            "card": "shinhan_0330",
+            "merchant": "스타벅스",
+            "amount": 5.71,
+            "currency": "USD",
+            "foreign": True,
+            "krw_amount": 8_000,
+            "at": "2026-12-08T10:00:00+09:00",
+        },
+    )
+
+    quote = connection.results[0][1]
+    assert quote["area"] == "overseas"
+    assert quote["discount"] == 400
+
+
+@pytest.mark.asyncio
+async def test_a_preview_of_a_foreign_message_quotes_the_overseas_area():
+    """The preview carries the currency of the message into its quote."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    connection = Connection()
+
+    await _ws_preview_message(
+        hass,
+        connection,
+        {
+            "id": 13,
+            "card": "shinhan_0330",
+            "message": (
+                "신한(0330)해외승인 김*욱 5.71 달러       "
+                "(US)12/08 10:00 스타벅스 누적631,799원"
+            ),
+            "posted_at": "2026-12-08T10:00:00+09:00",
+        },
+    )
+
+    payload = connection.results[0][1]
+    assert payload["parsed"]["channel"] is None
+    assert payload["quote"]["area"] == "overseas"
+    assert payload["quote"]["rate"] == pytest.approx(0.05)
+    # 5.71 USD is 7,994 won at the fallback rate, so 5% is 399 won.
+    assert payload["quote"]["discount"] == 399

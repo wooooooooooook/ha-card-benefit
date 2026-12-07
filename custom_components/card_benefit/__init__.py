@@ -114,6 +114,10 @@ QUOTE_SCHEMA = CARD_SCHEMA.extend(
         # Without a channel the quote infers one, exactly as a stored
         # transaction does.
         vol.Optional("channel"): vol.In(CHANNELS),
+        # A purchase abroad keeps its own currency; without one it is a won
+        # purchase at home.
+        vol.Optional("currency"): cv.string,
+        vol.Optional("foreign"): cv.boolean,
     }
 )
 
@@ -1402,7 +1406,11 @@ class CardBenefitRuntime(CardLookup):
         return transaction
 
     def async_quote(self, slug: str, amount: float, merchant: str, **kwargs: Any) -> dict[str, Any]:
-        """Quote a hypothetical purchase against the current limits."""
+        """Quote a hypothetical purchase against the current limits.
+
+        A purchase abroad is quoted with its own currency, so the overseas area
+        and its rate are the ones the purchase would really earn.
+        """
         profile = self.profile_for(slug)
         if profile is None:
             raise HomeAssistantError(f"Unknown card: {slug}")
@@ -1410,6 +1418,10 @@ class CardBenefitRuntime(CardLookup):
         at = kwargs.get("at") or dt_util.utcnow()
         if at.tzinfo is None:
             at = at.replace(tzinfo=dt_util.UTC)
+
+        currency = str(kwargs.get("currency") or "KRW").strip().upper() or "KRW"
+        foreign = bool(kwargs.get("foreign")) or currency != "KRW"
+        krw_amount = kwargs.get("krw_amount")
 
         member_slugs = self.group_members(profile)
         ledger: list[Transaction] = []
@@ -1425,7 +1437,16 @@ class CardBenefitRuntime(CardLookup):
             amount=float(amount),
             merchant=merchant,
             card_slug=slug,
-            categories=categories.resolve(merchant, profile.category_overrides),
+            currency=currency,
+            foreign=foreign,
+            krw_amount=float(krw_amount) if krw_amount is not None else None,
+            categories=categories.with_overseas(
+                categories.resolve(merchant, profile.category_overrides),
+                currency=currency,
+                foreign=foreign,
+                merchant=merchant,
+                overrides=profile.category_overrides,
+            ),
             tags=tags,
             raw="",
         )
@@ -2025,6 +2046,9 @@ async def _ws_preview_message(
                 parsed.merchant or "",
                 channel=parsed.channel,
                 at=parsed.occurred_at or posted_at,
+                currency=parsed.currency,
+                foreign=parsed.foreign,
+                krw_amount=parsed.krw_amount,
             )
         except Exception:  # noqa: BLE001 - a quote must not hide the preview
             _LOGGER.exception("Failed to quote the preview of %s", msg["card"])
@@ -2112,6 +2136,9 @@ async def _ws_remove_transaction(
         vol.Required("merchant"): cv.string,
         vol.Required("amount"): vol.Coerce(float),
         vol.Optional("channel"): vol.In(CHANNELS),
+        vol.Optional("currency"): cv.string,
+        vol.Optional("foreign"): cv.boolean,
+        vol.Optional("krw_amount"): vol.Coerce(float),
         vol.Optional("at"): cv.string,
     }
 )
@@ -2130,6 +2157,9 @@ async def _ws_quote(hass: HomeAssistant, connection, msg: dict[str, Any]) -> Non
             msg["merchant"],
             channel=msg.get("channel"),
             at=_msg_datetime(msg.get("at")),
+            currency=msg.get("currency"),
+            foreign=msg.get("foreign"),
+            krw_amount=msg.get("krw_amount"),
         )
     except HomeAssistantError as err:
         connection.send_error(msg["id"], "invalid_quote", str(err))
@@ -2350,6 +2380,8 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             call.data["merchant"],
             channel=call.data.get("channel"),
             at=call.data.get("at"),
+            currency=call.data.get("currency"),
+            foreign=call.data.get("foreign"),
         )
 
     async def _test_template(call: ServiceCall) -> dict[str, Any]:
