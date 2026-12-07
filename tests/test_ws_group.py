@@ -259,7 +259,7 @@ def test_transactions_websocket_shows_the_overseas_category_of_a_stored_row():
 
     row = connection.results[0][1]["transactions"][0]
     assert row["categories"] == ["overseas"]
-    assert row["benefit"] == 1_461
+    assert row["benefit"] == 1_493
     assert row["benefit_area"] == "overseas"
 
 

@@ -140,11 +140,14 @@ def parse_message(
     overrides: Mapping[str, Iterable[str]] | None = None,
     posted_at: datetime | None = None,
     tz: tzinfo | None = None,
+    markup_pct: float | None = None,
 ) -> ParsedMessage:
     """Parse a single phone notification.
 
     ``template`` wins over ``template_id``. ``posted_at`` is the notification
-    time and is used to infer the missing year and time. It never raises: a
+    time and is used to infer the missing year and time. ``markup_pct`` is the
+    card's 전신환매도율 spread and overseas fees (2.18% when omitted), added
+    once to a foreign amount to reach the won charge. It never raises: a
     message that does not match returns ``matched=False`` with an ``error``.
     """
     raw = message or ""
@@ -253,9 +256,14 @@ def parse_message(
     channel = channels.infer(merchant, resolved, raw)
 
     # A foreign amount is kept as it arrived and priced in won right here, so
-    # the stored transaction carries the applied rate and never needs the
-    # network when the rules are evaluated again.
-    conversion = exchange.convert(amount, currency) if foreign else None
+    # the stored transaction carries the applied rate, the issuer markup and
+    # the resulting won charge, and never needs the network when the rules are
+    # evaluated again.
+    conversion = (
+        exchange.convert(amount, currency, markup_pct=markup_pct)
+        if foreign
+        else None
+    )
 
     return ParsedMessage(
         raw=raw,
@@ -267,6 +275,8 @@ def parse_message(
         krw_amount=conversion.krw_amount if conversion else None,
         exchange_rate=conversion.rate if conversion else None,
         exchange_rate_source=conversion.source if conversion else None,
+        krw_base_amount=conversion.base_krw_amount if conversion else None,
+        fx_markup_pct=conversion.markup_pct if conversion else None,
         foreign=foreign,
         country=country,
         cancelled="취소" in (data.get("action") or ""),

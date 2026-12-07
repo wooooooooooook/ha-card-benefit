@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time, tzinfo
 from typing import Any
 
-from . import categories, periods
+from . import categories, exchange, periods
 from .models import Area, CardProfile, Service, Transaction, Tier
 
 CANCEL_WINDOW_DAYS = 7
@@ -815,8 +815,14 @@ def quote(
     group_transactions: Iterable[Transaction] | None = None,
     manual_usage: Mapping[str, float] | None = None,
     manual_benefit: Mapping[str, float] | None = None,
+    conversion: exchange.Conversion | None = None,
 ) -> dict[str, Any]:
-    """Return the expected discount and remaining limits of one purchase."""
+    """Return the expected discount and remaining limits of one purchase.
+
+    ``conversion`` is the exchange conversion of a foreign candidate; its
+    rate, markup and won amount are reported next to the benefit so the caller
+    can see how the won value was reached.
+    """
     ledger = list(transactions)
     baseline = evaluate(
         profile,
@@ -850,6 +856,12 @@ def quote(
         "month_benefit_remaining": after.month_benefit_remaining,
         "eligible": False,
     }
+    if conversion is not None:
+        result["won_amount"] = conversion.krw_amount
+        result["base_won_amount"] = conversion.base_krw_amount
+        result["exchange_rate"] = conversion.rate
+        result["fx_markup_pct"] = conversion.markup_pct
+        result["exchange_rate_source"] = conversion.source
 
     if matched is None:
         result["reason"] = "영역 미매칭 또는 할인 제외"

@@ -7,6 +7,7 @@ from datetime import date, datetime, time, tzinfo
 from typing import Any
 
 from . import channels, exchange
+from .const import DEFAULT_FX_MARKUP_PCT
 
 CHANNEL_OFFLINE = channels.CHANNEL_OFFLINE
 CHANNEL_APP = channels.CHANNEL_APP
@@ -40,6 +41,9 @@ class ParsedMessage:
     krw_amount: float | None = None
     exchange_rate: float | None = None
     exchange_rate_source: str | None = None
+    # 매매기준율 value and the issuer markup that turned it into krw_amount.
+    krw_base_amount: float | None = None
+    fx_markup_pct: float | None = None
     foreign: bool = False
     country: str | None = None
     cancelled: bool = False
@@ -70,6 +74,8 @@ class ParsedMessage:
             "krw_amount": self.krw_amount,
             "exchange_rate": self.exchange_rate,
             "exchange_rate_source": self.exchange_rate_source,
+            "krw_base_amount": self.krw_base_amount,
+            "fx_markup_pct": self.fx_markup_pct,
             "foreign": self.foreign,
             "country": self.country,
             "cancelled": self.cancelled,
@@ -100,10 +106,14 @@ class Transaction:
     currency: str = "KRW"
     foreign: bool = False
     # For a foreign charge: the won equivalent, the rate used (won per unit)
-    # and where that rate came from ("api", "fallback", ...).
+    # and where that rate came from ("api", "fallback", "manual", ...).
+    # ``krw_base_amount`` is the 매매기준율 value and ``fx_markup_pct`` the
+    # issuer spread and fee that were added to reach ``krw_amount``.
     krw_amount: float | None = None
     exchange_rate: float | None = None
     exchange_rate_source: str | None = None
+    krw_base_amount: float | None = None
+    fx_markup_pct: float | None = None
     country: str | None = None
     cancelled: bool = False
     is_cancellation: bool = False
@@ -167,6 +177,8 @@ class Transaction:
             "krw_amount": self.krw_amount,
             "exchange_rate": self.exchange_rate,
             "exchange_rate_source": self.exchange_rate_source,
+            "krw_base_amount": self.krw_base_amount,
+            "fx_markup_pct": self.fx_markup_pct,
             "country": self.country,
             "cancelled": self.cancelled,
             "is_cancellation": self.is_cancellation,
@@ -196,6 +208,8 @@ class Transaction:
             krw_amount=data.get("krw_amount"),
             exchange_rate=data.get("exchange_rate"),
             exchange_rate_source=data.get("exchange_rate_source"),
+            krw_base_amount=data.get("krw_base_amount"),
+            fx_markup_pct=data.get("fx_markup_pct"),
             country=data.get("country"),
             cancelled=bool(data.get("cancelled")),
             is_cancellation=bool(data.get("is_cancellation")),
@@ -292,6 +306,8 @@ class CardProfile:
     transit_type: str = "mobile"
     registered_month: str | None = None
     plan_day: bool = True
+    # 전신환매도율 spread + overseas fees added to a foreign approval.
+    fx_markup_pct: float = DEFAULT_FX_MARKUP_PCT
     timezone: tzinfo | None = None
     template_id: str = "shinhan"
     template: str | None = None
