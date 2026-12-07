@@ -296,19 +296,31 @@ def _skip_reason(transaction: Transaction) -> str | None:
 
 
 def _match_area(
-    profile: CardProfile, transaction: Transaction, local: datetime
+    profile: CardProfile,
+    transaction: Transaction,
+    local: datetime,
+    values: tuple[str, ...] | None = None,
 ) -> tuple[Service, Area] | None:
     """Return the best matching area for a transaction.
 
     Areas are compared by priority so a cafe merchant that also carries a
     restaurant category wins the cafe benefit, as the official rules require.
+
+    An overseas approval is settled by the overseas area alone. The official
+    table counts 해외 as its own area of the Daily Plan, so a foreign Starbucks
+    charge earns the overseas 5% whether it was made in the morning or the
+    evening, instead of the cafe 10% during the day and nothing at night.
     """
     best: tuple[Service, Area] | None = None
     channel = transaction.channel
-    values = effective_categories(profile, transaction)
+    if values is None:
+        values = effective_categories(profile, transaction)
+    overseas = categories.OVERSEAS in values
 
     for service in profile.services:
         for area in service.areas:
+            if overseas and categories.OVERSEAS not in area.categories:
+                continue
             if area.categories and not (area.categories & set(values)):
                 continue
             if area.channels and channel not in area.channels:
@@ -569,7 +581,8 @@ def evaluate(
             continue
 
         local = transaction.occurred_at.astimezone(tz)
-        matched = _match_area(profile, transaction, local)
+        values = effective_categories(profile, transaction)
+        matched = _match_area(profile, transaction, local, values)
         if matched is None:
             skipped.append(
                 {
@@ -644,6 +657,10 @@ def evaluate(
             and day.day == 1
             and service.id in PLAN_DAY_SERVICES
             and service.id not in plan_day_used
+            # The overseas area of the Daily Plan is outside Plan Day, so a
+            # foreign purchase neither earns the doubled rate nor spends the
+            # day's one doubled transaction.
+            and categories.OVERSEAS not in values
         )
         rate = area.rate * (2 if plan_day else 1)
 
@@ -820,9 +837,11 @@ def quote(
 
     matched = None
     local = None
+    values: tuple[str, ...] = ()
     if candidate.occurred_at is not None:
         local = candidate.occurred_at.astimezone(profile.timezone or now.tzinfo)
-        matched = _match_area(profile, candidate, local)
+        values = effective_categories(profile, candidate)
+        matched = _match_area(profile, candidate, local, values)
 
     delta = after.month_benefit - baseline.month_benefit
     result: dict[str, Any] = {
@@ -855,6 +874,7 @@ def quote(
         and local.day == 1
         and service.id in PLAN_DAY_SERVICES
         and not plan_day_used
+        and categories.OVERSEAS not in values
     )
     delta_entry = next(
         (

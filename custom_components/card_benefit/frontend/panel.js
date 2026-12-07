@@ -259,6 +259,7 @@ class CardBenefitPanel extends HTMLElement {
   }
 
   _channel(tx) {
+    if (tx.channel) return tx.channel;
     const tags = tx.tags || [];
     for (const channel of Object.keys(CHANNEL_LABELS)) {
       if (channel !== "offline" && tags.includes(channel)) return channel;
@@ -536,9 +537,12 @@ class CardBenefitPanel extends HTMLElement {
     const serviceCards = services
       .map((service) => this._renderOverviewService(service))
       .join("");
-    const quoteChannels = Object.entries(CHANNEL_LABELS)
-      .map(([value, label]) => `<option value="${value}">${label}</option>`)
-      .join("");
+    const quoteChannels = [
+      `<option value="">자동 추정</option>`,
+      ...Object.entries(CHANNEL_LABELS).map(
+        ([value, label]) => `<option value="${value}">${label}</option>`
+      ),
+    ].join("");
     const computedBenefit = Math.min(
       limit,
       services.reduce(
@@ -2007,7 +2011,7 @@ class CardBenefitPanel extends HTMLElement {
       root.getElementById("quote-merchant")?.value || ""
     ).trim();
     const amount = Number(root.getElementById("quote-amount")?.value || 0);
-    const channel = root.getElementById("quote-channel")?.value || "offline";
+    const channel = root.getElementById("quote-channel")?.value || "";
     if (!this._card) return;
     if (!merchant) {
       this._quoteStatus = "가맹점을 입력하세요.";
@@ -2029,7 +2033,7 @@ class CardBenefitPanel extends HTMLElement {
         card: this._card,
         merchant,
         amount,
-        channel,
+        channel: channel || undefined,
         at: new Date().toISOString(),
       });
       this._quoteStatus = "";

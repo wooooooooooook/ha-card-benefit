@@ -152,9 +152,8 @@ add_transaction:
         datetime:
     channel:
       name: 채널
-      description: 오프라인/앱/스마트오더/인앱/자동납부.
+      description: 오프라인/앱/스마트오더/인앱/자동납부. 비우면 가맹점·카테고리로 자동 추정.
       required: false
-      default: offline
       selector:
         select:
           options:
@@ -236,9 +235,8 @@ quote:
         datetime:
     channel:
       name: 채널
-      description: 오프라인/앱/스마트오더/인앱/자동납부.
+      description: 오프라인/앱/스마트오더/인앱/자동납부. 비우면 가맹점·카테고리로 자동 추정.
       required: false
-      default: offline
       selector:
         select:
           options:

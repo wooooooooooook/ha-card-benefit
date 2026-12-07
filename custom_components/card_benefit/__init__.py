@@ -64,7 +64,7 @@ from .const import (
     UNPARSED_LOG_LIMIT,
     VERSION,
 )
-from .models import CHANNEL_OFFLINE, CardProfile, Transaction
+from .models import CardProfile, Transaction
 from .profile import build_profile, matches_card
 from .registry import CardBenefitRegistry, CardLookup
 from .storage import CardBenefitStore, fingerprint
@@ -73,9 +73,11 @@ _LOGGER = logging.getLogger(__name__)
 
 CARD_SCHEMA = vol.Schema({vol.Required("card"): cv.string})
 
-CHANNEL_TAGS = frozenset({"app", "smart_order", "inapp", "auto_pay"})
-FLAG_TAGS = frozenset({"interest_free", "point_use", "promo"})
 CHANNELS = ["offline", "app", "smart_order", "inapp", "auto_pay"]
+# "offline" is a channel the owner can pick as explicitly as the others, so it
+# is stored as a tag and beats the channel inferred from the merchant.
+CHANNEL_TAGS = frozenset(CHANNELS)
+FLAG_TAGS = frozenset({"interest_free", "point_use", "promo"})
 
 PARSE_MESSAGE_SCHEMA = CARD_SCHEMA.extend(
     {
@@ -109,9 +111,9 @@ QUOTE_SCHEMA = CARD_SCHEMA.extend(
         vol.Required("amount"): vol.Coerce(float),
         vol.Required("merchant"): cv.string,
         vol.Optional("at"): cv.datetime,
-        vol.Optional("channel", default="offline"): vol.In(
-            ["offline", "app", "smart_order", "inapp", "auto_pay"]
-        ),
+        # Without a channel the quote infers one, exactly as a stored
+        # transaction does.
+        vol.Optional("channel"): vol.In(CHANNELS),
     }
 )
 
@@ -1080,6 +1082,14 @@ class CardBenefitRuntime(CardLookup):
             is_cancellation=parsed.cancelled,
             cumulative=parsed.cumulative,
             categories=parsed.categories,
+            # The channel the message itself implies is stored with the row, so
+            # the panel and the ledger agree on how it was counted. A channel
+            # the owner picks later replaces it through the edit path.
+            tags=(
+                {parsed.channel}
+                if parsed.channel and parsed.channel != "offline"
+                else set()
+            ),
             raw=parsed.raw,
         )
 
@@ -1156,7 +1166,7 @@ class CardBenefitRuntime(CardLookup):
             )
 
         tag_set = {str(tag) for tag in (tags or ())}
-        if channel and channel in CHANNEL_TAGS:
+        if channel and channel in CHANNELS:
             tag_set.add(channel)
 
         transaction = Transaction(
@@ -1326,15 +1336,25 @@ class CardBenefitRuntime(CardLookup):
     async def async_tag_transaction(
         self, slug: str, transaction_id: str, tags: Iterable[str]
     ) -> bool:
-        """Tag a transaction (channel, interest-free, promotion, ...)."""
+        """Tag a transaction (channel, interest-free, promotion, ...).
+
+        A channel given here is the owner's choice, so it replaces the channel
+        inferred from the merchant instead of being added next to it.
+        """
         located = self._locate_transaction(slug, transaction_id)
         if located is None:
             return False
         owner, owner_slug = located
         transactions = owner.store.transactions(owner_slug)
+        given = {str(tag) for tag in tags}
+        chosen_channels = given & CHANNEL_TAGS
         for transaction in transactions:
             if transaction.id == transaction_id:
-                transaction.tags.update(str(tag) for tag in tags)
+                if chosen_channels:
+                    transaction.tags = (
+                        transaction.tags - CHANNEL_TAGS
+                    ) | chosen_channels
+                transaction.tags.update(given - CHANNEL_TAGS)
                 owner.store.set_transactions(owner_slug, transactions)
                 self.async_recompute()
                 owner.store.async_save()
@@ -1386,7 +1406,7 @@ class CardBenefitRuntime(CardLookup):
         profile = self.profile_for(slug)
         if profile is None:
             raise HomeAssistantError(f"Unknown card: {slug}")
-        channel = kwargs.get("channel") or "offline"
+        channel = kwargs.get("channel")
         at = kwargs.get("at") or dt_util.utcnow()
         if at.tzinfo is None:
             at = at.replace(tzinfo=dt_util.UTC)
@@ -1396,7 +1416,9 @@ class CardBenefitRuntime(CardLookup):
         for member in member_slugs:
             ledger.extend(self.ledger(member))
 
-        tags = set() if channel == CHANNEL_OFFLINE else {channel}
+        # A given channel is an explicit choice; without one the candidate is
+        # judged with the channel its merchant implies, like a stored row.
+        tags = {channel} if channel in CHANNELS else set()
         candidate = Transaction(
             id=f"quote-{slug}",
             occurred_at=at,
@@ -2001,7 +2023,7 @@ async def _ws_preview_message(
                 msg["card"],
                 parsed.amount,
                 parsed.merchant or "",
-                channel=CHANNEL_OFFLINE,
+                channel=parsed.channel,
                 at=parsed.occurred_at or posted_at,
             )
         except Exception:  # noqa: BLE001 - a quote must not hide the preview
@@ -2106,7 +2128,7 @@ async def _ws_quote(hass: HomeAssistant, connection, msg: dict[str, Any]) -> Non
             msg["card"],
             msg["amount"],
             msg["merchant"],
-            channel=msg.get("channel") or CHANNEL_OFFLINE,
+            channel=msg.get("channel"),
             at=_msg_datetime(msg.get("at")),
         )
     except HomeAssistantError as err:

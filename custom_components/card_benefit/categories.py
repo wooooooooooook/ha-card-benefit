@@ -15,25 +15,25 @@ from collections.abc import Iterable, Mapping
 OVERSEAS = "overseas"
 
 DEFAULT_KEYWORDS: dict[str, tuple[str, ...]] = {
+    # The Time Plan table names the cafes it covers, so a generic "카페" would
+    # claim a discount at a store the card does not pay for.
     "cafe": (
         "스타벅스",
+        "투썸플레이스",
         "투썸",
         "폴바셋",
         "커피빈",
         "메가MGC커피",
         "메가커피",
         "이디야",
-        "커피",
-        "카페",
-        "베이커리",
-        "파리바게뜨",
-        "뚜레쥬르",
     ),
     "restaurant": (
         "한식",
         "일식",
         "양식",
         "중식",
+        "일반대중음식",
+        "대중음식",
         "패스트푸드",
         "뷔페",
         "분식",
@@ -51,7 +51,6 @@ DEFAULT_KEYWORDS: dict[str, tuple[str, ...]] = {
         "GS25",
         "세븐일레븐",
         "이마트24",
-        "미니스톱",
         "편의점",
     ),
     "delivery": (
@@ -60,41 +59,28 @@ DEFAULT_KEYWORDS: dict[str, tuple[str, ...]] = {
         "요기요",
         "쿠팡이츠",
         "땡겨요",
-        "배달",
     ),
     "mart": (
-        "트레이더스",
         "이마트",
+        "트레이더스",
         "롯데마트",
-        "홈플러스",
-        "코스트코",
-        "하나로마트",
-        "농협하나로",
-        "마트",
     ),
     "online_shopping": (
         "네이버플러스",
-        "네이버쇼핑",
         "쿠팡",
         "SSG",
         "무신사",
         "29CM",
-        "11번가",
-        "G마켓",
-        "지마켓",
-        "옥션",
-        "컬리",
-        "온라인쇼핑",
     ),
     "outlet": (
         "프리미엄아울렛",
+        "프리미엄 아울렛",
         "신세계사이먼",
         "아울렛",
     ),
     "accessories": (
         "올리브영",
         "다이소",
-        "잡화",
     ),
     "fuel": (
         "SK에너지",
@@ -104,20 +90,15 @@ DEFAULT_KEYWORDS: dict[str, tuple[str, ...]] = {
         "주유소",
         "주유",
     ),
-    "car_sharing": (
-        "쏘카",
-        "그린카",
-        "카쉐어링",
-    ),
+    "car_sharing": ("쏘카",),
     "parking": (
         "주차장",
+        "카카오T 주차",
         "하이파킹",
         "주차",
     ),
     "taxi": (
         "카카오T",
-        "우버",
-        "타다",
         "택시",
     ),
     "overseas": ("해외",),
@@ -140,8 +121,6 @@ DEFAULT_KEYWORDS: dict[str, tuple[str, ...]] = {
         "교보문고",
         "YES24",
         "예스24",
-        "알라딘",
-        "온라인서점",
     ),
     "utility": (
         "아파트관리비",
@@ -162,8 +141,6 @@ DEFAULT_KEYWORDS: dict[str, tuple[str, ...]] = {
         "유플러스",
         "통신요금",
         "휴대폰요금",
-        "알뜰폰",
-        "통신",
     ),
     "subscription": (
         "넷플릭스",
@@ -171,12 +148,11 @@ DEFAULT_KEYWORDS: dict[str, tuple[str, ...]] = {
         "티빙",
         "디즈니",
         "밀리의서재",
-        "왓챠",
-        "웨이브",
     ),
     "membership": (
         "네이버플러스",
         "쿠팡와우",
+        "쿠팡 와우",
     ),
     "fitness": (
         "스포츠센터",
@@ -189,8 +165,6 @@ DEFAULT_KEYWORDS: dict[str, tuple[str, ...]] = {
     "movie": (
         "CGV",
         "롯데시네마",
-        "메가박스",
-        "영화",
     ),
     "transit": (
         "지하철",
@@ -203,6 +177,34 @@ DEFAULT_KEYWORDS: dict[str, tuple[str, ...]] = {
         "하이패스",
         "교통",
     ),
+}
+
+# A phrase that keeps a merchant out of a category even though it carries one
+# of the keywords above. The official table leaves these out (a warehouse club,
+# a corporate supermarket, an app delivery order inside the shopping mall, an
+# economy phone plan), and counting them would show a discount that never
+# arrives. Only the shipped keywords are screened: a merchant the owner
+# classified by hand stays where they put it.
+DEFAULT_EXCLUDES: dict[str, tuple[str, ...]] = {
+    "mart": (
+        "에브리데이",
+        "이마트24",
+    ),
+    "online_shopping": (
+        "쿠팡이츠",
+        "쿠팡와우",
+        "쿠팡 와우",
+        "멤버십",
+    ),
+    "telecom": (
+        "알뜰폰",
+        "선불폰",
+        "결합상품",
+        "인터넷",
+        "IPTV",
+        "유선전화",
+    ),
+    "movie": ("메가박스",),
 }
 
 CATEGORY_NAMES: dict[str, str] = {
@@ -241,6 +243,17 @@ def keywords_for(
     if overrides:
         keywords.extend(overrides.get(category, ()))
     return tuple(dict.fromkeys(keywords))
+
+
+def is_excluded(category: str, merchant: str | None) -> bool:
+    """Return True when the merchant carries a phrase that disqualifies it."""
+    if not merchant:
+        return False
+    name = merchant.casefold()
+    return any(
+        str(keyword).casefold() in name
+        for keyword in DEFAULT_EXCLUDES.get(category, ())
+    )
 
 
 def is_overseas(
@@ -334,8 +347,19 @@ def resolve(
                 categories.append(category)
 
     for category in categories:
-        for keyword in keywords_for(category, overrides):
-            folded = keyword.casefold()
+        # A merchant the owner classified by hand is matched through the
+        # override keyword below even when the shipped keywords are screened
+        # out, so an explicit choice always stands.
+        shipped = (
+            ()
+            if is_excluded(category, merchant)
+            else DEFAULT_KEYWORDS.get(category, ())
+        )
+        keywords = list(shipped)
+        if overrides:
+            keywords.extend(overrides.get(category, ()))
+        for keyword in dict.fromkeys(keywords):
+            folded = str(keyword).casefold()
             if folded and folded in name:
                 matched.append((len(folded), len(matched), category))
 
