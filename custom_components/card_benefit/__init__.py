@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import voluptuous as vol
 from homeassistant.components import websocket_api
@@ -60,6 +61,7 @@ from .const import (
     EVENT_TRANSACTION,
     PLATFORMS,
     SUBENTRY_TYPE_CARD,
+    UNPARSED_LOG_LIMIT,
     VERSION,
 )
 from .models import CHANNEL_OFFLINE, CardProfile, Transaction
@@ -121,6 +123,21 @@ TEST_TEMPLATE_SCHEMA = vol.Schema(
     }
 )
 
+ADD_TRANSACTION_SCHEMA = CARD_SCHEMA.extend(
+    {
+        vol.Required("merchant"): cv.string,
+        vol.Required("amount"): vol.Coerce(float),
+        vol.Optional("at"): cv.datetime,
+        vol.Optional("channel"): vol.In(CHANNELS),
+        vol.Optional("tags"): vol.All(cv.ensure_list, [cv.string]),
+        vol.Optional("categories"): vol.All(cv.ensure_list, [cv.string]),
+        vol.Optional("kind"): cv.string,
+        vol.Optional("installment_months"): vol.Coerce(int),
+        vol.Optional("currency"): cv.string,
+        vol.Optional("memo"): cv.string,
+    }
+)
+
 
 def _parse_post_time(value: Any) -> datetime | None:
     """Return the notification time as a datetime.
@@ -175,6 +192,23 @@ def _parse_month(value: str | None) -> date | None:
         return None
 
 
+CARD_MESSAGE_HINTS = ("승인", "취소", "결제", "이용내역", "이용금액", "청구")
+
+
+def _looks_like_card_message(message: str) -> bool:
+    """Return True for a message that reads like a card approval.
+
+    The notification sensor sees every SMS of the allow-listed app, so the
+    panel's log would otherwise fill with ads and delivery notices and push a
+    real missed approval out of the buffer. Only a message that names a card
+    action and carries an amount is worth keeping.
+    """
+    text = message or ""
+    if not any(hint in text for hint in CARD_MESSAGE_HINTS):
+        return False
+    return any(char.isdigit() for char in text)
+
+
 def _keywords(value: Any) -> list[str]:
     """Normalize a comma separated string or a list of keywords."""
     if not value:
@@ -211,6 +245,9 @@ class CardBenefitRuntime(CardLookup):
         self.subentry_ids: dict[str, str] = {}
         self.states: dict[str, engine.CardState] = {}
         self.unparsed: dict[str, int] = {}
+        # Notifications that matched no card at all; the panel shows them next
+        # to the parse errors so a missed approval can be added by hand.
+        self.no_match = 0
         self.last_errors: dict[str, str] = {}
         # The category mappings a card was configured with, kept apart from the
         # mappings learned at runtime so learning can be rebuilt from scratch.
@@ -807,7 +844,12 @@ class CardBenefitRuntime(CardLookup):
             post_time = new_state.last_updated.isoformat()
 
         self.hass.async_create_task(
-            self.async_handle_notification(message, title=title, post_time=post_time)
+            self.async_handle_notification(
+                message,
+                title=title,
+                post_time=post_time,
+                package=package if isinstance(package, str) else None,
+            )
         )
 
     async def _async_midnight(self, now: datetime) -> None:
@@ -872,6 +914,7 @@ class CardBenefitRuntime(CardLookup):
         *,
         title: str = "",
         post_time: str | int | float | datetime | None = None,
+        package: str | None = None,
     ) -> bool:
         """Parse a notification and store the resulting transactions."""
         if not message:
@@ -892,7 +935,22 @@ class CardBenefitRuntime(CardLookup):
             if not matches_card(profile, message):
                 continue
             handled = True
-            await self._async_parse_and_store(slug, message, posted_at)
+            await self._async_parse_and_store(
+                slug, message, posted_at, title=title, package=package
+            )
+
+        # A notification no card recognised is kept in the panel's log: it is
+        # exactly the kind of approval the user has to add by hand.
+        if not handled and _looks_like_card_message(message):
+            self.no_match += 1
+            self._record_unparsed(
+                "no_match",
+                message,
+                None,
+                title=title,
+                posted_at=posted_at,
+                package=package,
+            )
 
         # The fingerprint is recorded only once the message has been handled.
         # Recording it first would mark a notification as seen even when
@@ -902,6 +960,48 @@ class CardBenefitRuntime(CardLookup):
         self.store.async_save()
         return handled
 
+    def _record_unparsed(
+        self,
+        reason: str,
+        message: str,
+        card: str | None,
+        *,
+        title: str = "",
+        posted_at: datetime | None = None,
+        package: str | None = None,
+    ) -> dict[str, Any]:
+        """Keep a notification that was ignored or failed to parse.
+
+        The buffer lives with the hub's store so the panel can still show the
+        original text after a Home Assistant restart.
+        """
+        moment = posted_at.isoformat() if posted_at else ""
+        ident = hashlib.sha1(
+            f"{reason}|{card or ''}|{moment}|{message}".encode()
+        ).hexdigest()[:16]
+        entry = {
+            "id": ident,
+            "reason": reason,
+            "card": card,
+            "raw": message,
+            "title": title or "",
+            "package": package or "",
+            "posted_at": moment or None,
+            "recorded_at": dt_util.utcnow().isoformat(),
+        }
+        self.store.add_unparsed_log(entry)
+        self.store.async_save()
+        return entry
+
+    def unparsed_logs(self) -> list[dict[str, Any]]:
+        """Return this hub's ignored notifications, newest first."""
+        return list(reversed(self.store.unparsed_logs()))
+
+    def async_clear_unparsed_logs(self) -> None:
+        """Forget the ignored notifications of this hub."""
+        self.store.clear_unparsed_logs()
+        self.store.async_save()
+
     async def _async_parse_and_store(
         self,
         slug: str,
@@ -909,6 +1009,8 @@ class CardBenefitRuntime(CardLookup):
         posted_at: datetime,
         *,
         save: bool = True,
+        title: str = "",
+        package: str | None = None,
     ) -> parser.ParsedMessage:
         """Parse a message for one card and append the transaction."""
         profile = self.profile_for(slug)
@@ -924,11 +1026,36 @@ class CardBenefitRuntime(CardLookup):
         )
 
         if not parsed.matched:
+            # The card was recognised by its detect keywords but no template
+            # read the message: keep the text so the panel can show it and the
+            # user can fix the pattern or add the row by hand.
+            if save and parsed.error:
+                self.unparsed[slug] = self.unparsed.get(slug, 0) + 1
+                self.last_errors[slug] = f"{parsed.error}: {message[:160]}"
+                self._record_unparsed(
+                    "no_match",
+                    message,
+                    slug,
+                    title=title,
+                    posted_at=posted_at,
+                    package=package,
+                )
+                self.async_recompute()
             return parsed
 
         if parsed.error is not None:
-            self.unparsed[slug] = self.unparsed.get(slug, 0) + 1
-            self.last_errors[slug] = f"{parsed.error}: {message[:160]}"
+            if save:
+                # A preview must not change what the panel reports as failures.
+                self.unparsed[slug] = self.unparsed.get(slug, 0) + 1
+                self.last_errors[slug] = f"{parsed.error}: {message[:160]}"
+                self._record_unparsed(
+                    "parse_error",
+                    message,
+                    slug,
+                    title=title,
+                    posted_at=parsed.occurred_at or posted_at,
+                    package=package,
+                )
             self.async_recompute()
             return parsed
 
@@ -983,6 +1110,88 @@ class CardBenefitRuntime(CardLookup):
         return await self._async_parse_and_store(
             slug, message, posted_at or dt_util.utcnow(), save=save
         )
+
+    async def async_add_manual_transaction(
+        self,
+        slug: str,
+        *,
+        amount: float,
+        merchant: str,
+        occurred_at: datetime | None = None,
+        channel: str | None = None,
+        tags: Iterable[str] | None = None,
+        category_ids: Iterable[str] | None = None,
+        kind: str | None = None,
+        installment_months: int | None = None,
+        currency: str = "KRW",
+        memo: str | None = None,
+    ) -> Transaction:
+        """Add a transaction the user typed in, for a missed notification.
+
+        The entry is marked manual so the keep-days trimming does not drop a
+        back-filled purchase, and a chosen category is learned for the merchant
+        exactly as it is when a stored row is edited.
+        """
+        profile = self.profile_for(slug)
+        if profile is None:
+            raise HomeAssistantError(f"Unknown card: {slug}")
+
+        name = (merchant or "").strip()
+        if not name:
+            raise HomeAssistantError("Merchant is required")
+        if amount <= 0:
+            raise HomeAssistantError("Amount must be greater than zero")
+
+        at = occurred_at or dt_util.utcnow()
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=profile.timezone or dt_util.DEFAULT_TIME_ZONE)
+
+        if category_ids is None:
+            chosen = categories.resolve(name, profile.category_overrides)
+        else:
+            chosen = tuple(
+                dict.fromkeys(
+                    str(item).strip() for item in category_ids if str(item).strip()
+                )
+            )
+
+        tag_set = {str(tag) for tag in (tags or ())}
+        if channel and channel in CHANNEL_TAGS:
+            tag_set.add(channel)
+
+        transaction = Transaction(
+            id=f"manual-{slug}-{uuid4().hex[:12]}",
+            occurred_at=at,
+            amount=float(amount),
+            merchant=name,
+            card_slug=slug,
+            kind=(kind or None),
+            installment_months=installment_months,
+            currency=(currency or "KRW").strip().upper() or "KRW",
+            categories=chosen,
+            tags=tag_set,
+            raw=(memo or "").strip(),
+            manual=True,
+        )
+
+        store = self.store_for(slug)
+        transactions = store.transactions(slug)
+        transactions.append(transaction)
+        self._write_ledger(slug, transactions)
+
+        touched = {store}
+        if chosen:
+            self._learn_categories(slug, name, chosen)
+            touched |= self._apply_category_to_group(slug, name, chosen)
+
+        self.async_recompute()
+        for item in touched:
+            item.async_save()
+        self.hass.bus.async_fire(
+            EVENT_TRANSACTION,
+            {"card": slug, "transaction": transaction.to_dict(), "manual": True},
+        )
+        return transaction
 
     def _locate_transaction(
         self, slug: str, transaction_id: str
@@ -1260,6 +1469,13 @@ def _async_setup_websocket(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, _ws_overview)
     websocket_api.async_register_command(hass, _ws_transactions)
     websocket_api.async_register_command(hass, _ws_update_transaction)
+    websocket_api.async_register_command(hass, _ws_parse_message)
+    websocket_api.async_register_command(hass, _ws_preview_message)
+    websocket_api.async_register_command(hass, _ws_add_transaction)
+    websocket_api.async_register_command(hass, _ws_remove_transaction)
+    websocket_api.async_register_command(hass, _ws_quote)
+    websocket_api.async_register_command(hass, _ws_unparsed_logs)
+    websocket_api.async_register_command(hass, _ws_clear_unparsed_logs)
     websocket_api.async_register_command(hass, _ws_rules)
     websocket_api.async_register_command(hass, _ws_update_rules)
 
@@ -1416,10 +1632,33 @@ async def _ws_overview(
                 last["benefit"] = float(benefit["discount"])
                 last["benefit_area_name"] = benefit.get("area_name")
         unparsed = 0
+        no_match = 0
         for member in members:
             member_runtime = _owner(runtimes, member)
             if member_runtime is not None:
                 unparsed += member_runtime.unparsed.get(member, 0)
+                no_match += member_runtime.no_match
+
+        # The panel offers to classify the rows that earned no category yet,
+        # so the count is taken over the period the card is evaluated in.
+        tz = profile.timezone or dt_util.DEFAULT_TIME_ZONE
+        period = periods.current_period(
+            dt_util.utcnow(),
+            tz,
+            reset_basis=profile.reset_basis,
+            billing_day=profile.billing_day,
+        )
+        uncategorized = 0
+        for transaction in ledger:
+            if "adjustment" in transaction.tags:
+                continue
+            if not transaction.counts_discount:
+                continue
+            if not period.contains(periods.local_date(transaction.occurred_at, tz)):
+                continue
+            if not engine.effective_categories(profile, transaction):
+                uncategorized += 1
+
         data.update(
             {
                 "slug": slug,
@@ -1430,6 +1669,9 @@ async def _ws_overview(
                 "members": member_rows,
                 "ledger_count": len(ledger),
                 "unparsed": unparsed,
+                "unparsed_no_match": no_match,
+                "uncategorized": uncategorized,
+                "period_key": period.key,
             }
         )
         for member in members:
@@ -1451,13 +1693,19 @@ async def _ws_overview(
     {
         vol.Required("type"): "card_benefit/transactions",
         vol.Required("card"): cv.string,
+        vol.Optional("month"): cv.string,
     }
 )
 @websocket_api.async_response
 async def _ws_transactions(
     hass: HomeAssistant, connection, msg: dict[str, Any]
 ) -> None:
-    """Return the ledger of a card or its shared group, newest first."""
+    """Return the ledger of a card or its shared group, newest first.
+
+    ``month`` (``YYYY-MM``) narrows the rows to one calendar month in card
+    time and defaults to the current month; the answer also lists the months
+    that hold rows so the panel can move between them.
+    """
     try:
         runtime = _resolve(hass, msg["card"])
     except HomeAssistantError as err:
@@ -1467,6 +1715,7 @@ async def _ws_transactions(
     profiles = _merged_profiles(_runtimes(hass))
     profile = profiles[msg["card"]]
     members = ui_data.group_members(profiles, msg["card"])
+    tz = profile.timezone or dt_util.DEFAULT_TIME_ZONE
     transactions = sorted(
         (
             transaction
@@ -1476,6 +1725,20 @@ async def _ws_transactions(
         key=lambda transaction: (transaction.occurred_at, transaction.id),
         reverse=True,
     )
+
+    def month_of(transaction: Transaction) -> str:
+        return periods.month_key(periods.local_date(transaction.occurred_at, tz))
+
+    current = periods.month_key(periods.local_date(dt_util.utcnow(), tz))
+    months = {month_of(transaction) for transaction in transactions}
+    months.add(current)
+    available = sorted(months, reverse=True)
+    requested = str(msg.get("month") or "").strip()[:7]
+    month = requested or current
+    visible = [
+        transaction for transaction in transactions if month_of(transaction) == month
+    ]
+
     try:
         benefits = runtime.benefit_index(msg["card"])
     except Exception:  # noqa: BLE001 - never break the panel
@@ -1484,13 +1747,13 @@ async def _ws_transactions(
         )
         benefits = {}
     items: list[dict[str, Any]] = []
-    for transaction in transactions:
+    stats = {"count": len(visible), "uncategorized": 0, "zero_benefit": 0}
+    for transaction in visible:
         data = transaction.to_dict()
         # A foreign charge is classified as overseas while it is evaluated, so
         # the editor shows the same category the benefit used.
-        data["categories"] = list(
-            engine.effective_categories(profile, transaction)
-        )
+        effective = engine.effective_categories(profile, transaction)
+        data["categories"] = list(effective)
         owner = profiles.get(transaction.card_slug, profile)
         data["card_name"] = owner.name
         benefit = benefits.get(transaction.id)
@@ -1502,11 +1765,20 @@ async def _ws_transactions(
             data["benefit_area"] = benefit.get("area")
             data["benefit_area_name"] = benefit.get("area_name")
             data["benefit_service"] = benefit.get("service")
+        if "adjustment" not in transaction.tags:
+            if not data["categories"]:
+                stats["uncategorized"] += 1
+            if not data["benefit"]:
+                stats["zero_benefit"] += 1
         items.append(data)
     connection.send_result(
         msg["id"],
         {
             "transactions": items,
+            "month": month,
+            "months": available,
+            "current_month": current,
+            "stats": stats,
             "shared": len(members) > 1,
             "members": [
                 {
@@ -1652,6 +1924,279 @@ async def _ws_update_transaction(
     connection.send_result(msg["id"], {"updated": True})
 
 
+def _msg_datetime(value: Any) -> datetime | None:
+    """Read a datetime from a WebSocket message or service data."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        return dt_util.parse_datetime(value)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return _parse_post_time(value)
+    return None
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "card_benefit/parse_message",
+        vol.Required("card"): cv.string,
+        vol.Required("message"): cv.string,
+        vol.Optional("posted_at"): cv.string,
+        vol.Optional("save", default=True): cv.boolean,
+    }
+)
+@websocket_api.async_response
+async def _ws_parse_message(
+    hass: HomeAssistant, connection, msg: dict[str, Any]
+) -> None:
+    """Parse a pasted notification, optionally storing it."""
+    try:
+        runtime = _resolve(hass, msg["card"])
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+        return
+    parsed = await runtime.async_parse_message(
+        msg["card"],
+        msg["message"],
+        posted_at=_msg_datetime(msg.get("posted_at")),
+        save=msg.get("save", True),
+    )
+    connection.send_result(
+        msg["id"],
+        {"saved": parsed.ok and msg.get("save", True), **parsed.as_dict()},
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "card_benefit/preview_message",
+        vol.Required("card"): cv.string,
+        vol.Required("message"): cv.string,
+        vol.Optional("posted_at"): cv.string,
+    }
+)
+@websocket_api.async_response
+async def _ws_preview_message(
+    hass: HomeAssistant, connection, msg: dict[str, Any]
+) -> None:
+    """Parse a notification without saving it and quote its benefit."""
+    try:
+        runtime = _resolve(hass, msg["card"])
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+        return
+    posted_at = _msg_datetime(msg.get("posted_at")) or dt_util.utcnow()
+    parsed = await runtime.async_parse_message(
+        msg["card"], msg["message"], posted_at=posted_at, save=False
+    )
+    result: dict[str, Any] = {
+        "parsed": parsed.as_dict(),
+        "matched": parsed.matched,
+        "ok": parsed.ok,
+    }
+    if parsed.matched and parsed.error is None and parsed.amount > 0:
+        try:
+            result["quote"] = runtime.async_quote(
+                msg["card"],
+                parsed.amount,
+                parsed.merchant or "",
+                channel=CHANNEL_OFFLINE,
+                at=parsed.occurred_at or posted_at,
+            )
+        except Exception:  # noqa: BLE001 - a quote must not hide the preview
+            _LOGGER.exception("Failed to quote the preview of %s", msg["card"])
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "card_benefit/add_transaction",
+        vol.Required("card"): cv.string,
+        vol.Required("merchant"): cv.string,
+        vol.Required("amount"): vol.Coerce(float),
+        vol.Optional("at"): cv.string,
+        vol.Optional("channel"): vol.In(CHANNELS),
+        vol.Optional("tags"): vol.All(cv.ensure_list, [cv.string]),
+        vol.Optional("categories"): vol.All(cv.ensure_list, [cv.string]),
+        vol.Optional("kind"): cv.string,
+        vol.Optional("installment_months"): vol.Coerce(int),
+        vol.Optional("currency"): cv.string,
+        vol.Optional("memo"): cv.string,
+    }
+)
+@websocket_api.async_response
+async def _ws_add_transaction(
+    hass: HomeAssistant, connection, msg: dict[str, Any]
+) -> None:
+    """Add a missing transaction that the user typed in."""
+    try:
+        runtime = _resolve(hass, msg["card"])
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+        return
+    try:
+        transaction = await runtime.async_add_manual_transaction(
+            msg["card"],
+            amount=msg["amount"],
+            merchant=msg["merchant"],
+            occurred_at=_msg_datetime(msg.get("at")),
+            channel=msg.get("channel"),
+            tags=msg.get("tags"),
+            category_ids=msg.get("categories"),
+            kind=msg.get("kind"),
+            installment_months=msg.get("installment_months"),
+            currency=msg.get("currency") or "KRW",
+            memo=msg.get("memo"),
+        )
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "invalid_transaction", str(err))
+        return
+    connection.send_result(
+        msg["id"], {"added": True, "transaction": transaction.to_dict()}
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "card_benefit/remove_transaction",
+        vol.Required("card"): cv.string,
+        vol.Required("transaction_id"): cv.string,
+    }
+)
+@websocket_api.async_response
+async def _ws_remove_transaction(
+    hass: HomeAssistant, connection, msg: dict[str, Any]
+) -> None:
+    """Delete one transaction from the ledger of its card."""
+    try:
+        runtime = _resolve(hass, msg["card"])
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+        return
+    removed = await runtime.async_remove_transaction(
+        msg["card"], msg["transaction_id"]
+    )
+    if not removed:
+        connection.send_error(msg["id"], "not_found", "Transaction not found")
+        return
+    connection.send_result(msg["id"], {"removed": True})
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "card_benefit/quote",
+        vol.Required("card"): cv.string,
+        vol.Required("merchant"): cv.string,
+        vol.Required("amount"): vol.Coerce(float),
+        vol.Optional("channel"): vol.In(CHANNELS),
+        vol.Optional("at"): cv.string,
+    }
+)
+@websocket_api.async_response
+async def _ws_quote(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    """Return the expected discount of a purchase before paying."""
+    try:
+        runtime = _resolve(hass, msg["card"])
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+        return
+    try:
+        result = runtime.async_quote(
+            msg["card"],
+            msg["amount"],
+            msg["merchant"],
+            channel=msg.get("channel") or CHANNEL_OFFLINE,
+            at=_msg_datetime(msg.get("at")),
+        )
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "invalid_quote", str(err))
+        return
+    connection.send_result(msg["id"], result)
+
+
+def _log_runtimes(
+    hass: HomeAssistant, card: str | None
+) -> list[CardBenefitRuntime]:
+    """Return the hubs whose logs belong to a card or to every hub."""
+    runtimes = _runtimes(hass)
+    if not card:
+        return runtimes
+    profiles = _merged_profiles(runtimes)
+    if card not in profiles:
+        return []
+    owners: list[CardBenefitRuntime] = []
+    for member in ui_data.group_members(profiles, card):
+        runtime = _owner(runtimes, member)
+        if runtime is not None and runtime not in owners:
+            owners.append(runtime)
+    return owners
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "card_benefit/unparsed_logs",
+        vol.Optional("card"): cv.string,
+    }
+)
+@websocket_api.async_response
+async def _ws_unparsed_logs(
+    hass: HomeAssistant, connection, msg: dict[str, Any]
+) -> None:
+    """Return the recent notifications that were not stored in a ledger."""
+    runtimes = _runtimes(hass)
+    profiles = _merged_profiles(runtimes)
+    card = msg.get("card")
+    members: set[str] | None = None
+    if card:
+        if card not in profiles:
+            connection.send_error(msg["id"], "not_found", f"Unknown card: {card}")
+            return
+        members = set(ui_data.group_members(profiles, card))
+
+    entries: list[dict[str, Any]] = []
+    for runtime in _log_runtimes(hass, card):
+        for entry in runtime.unparsed_logs():
+            entry_card = entry.get("card")
+            # A notification that matched no card cannot be attributed to a
+            # group, so it is offered wherever the log is opened.
+            if members is not None and entry_card and entry_card not in members:
+                continue
+            data = dict(entry)
+            data["card_name"] = (
+                profiles[entry_card].name if entry_card in profiles else None
+            )
+            entries.append(data)
+
+    entries.sort(key=lambda item: str(item.get("recorded_at") or ""), reverse=True)
+    entries = entries[:UNPARSED_LOG_LIMIT]
+    connection.send_result(
+        msg["id"],
+        {
+            "logs": entries,
+            "count": len(entries),
+            "no_match": sum(runtime.no_match for runtime in _log_runtimes(hass, card)),
+        },
+    )
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "card_benefit/clear_unparsed_logs",
+        vol.Optional("card"): cv.string,
+    }
+)
+@websocket_api.async_response
+async def _ws_clear_unparsed_logs(
+    hass: HomeAssistant, connection, msg: dict[str, Any]
+) -> None:
+    """Clear the ignored-notification log of one screen or of every hub."""
+    runtimes = _log_runtimes(hass, msg.get("card"))
+    for runtime in runtimes:
+        runtime.async_clear_unparsed_logs()
+    connection.send_result(msg["id"], {"cleared": len(runtimes)})
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up a card benefit config entry."""
     await _async_setup_panel(hass)
@@ -1758,6 +2303,23 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             call.data.get("reason"),
         )
 
+    async def _add_transaction(call: ServiceCall) -> dict[str, Any]:
+        runtime = _resolve(hass, call.data["card"])
+        transaction = await runtime.async_add_manual_transaction(
+            call.data["card"],
+            amount=call.data["amount"],
+            merchant=call.data["merchant"],
+            occurred_at=call.data.get("at"),
+            channel=call.data.get("channel"),
+            tags=call.data.get("tags"),
+            category_ids=call.data.get("categories"),
+            kind=call.data.get("kind"),
+            installment_months=call.data.get("installment_months"),
+            currency=call.data.get("currency") or "KRW",
+            memo=call.data.get("memo"),
+        )
+        return {"added": True, "transaction": transaction.to_dict()}
+
     async def _quote(call: ServiceCall) -> dict[str, Any]:
         runtime = _resolve(hass, call.data["card"])
         return runtime.async_quote(
@@ -1815,6 +2377,13 @@ async def async_setup_services(hass: HomeAssistant) -> None:
     )
     hass.services.async_register(
         DOMAIN, "adjust_spend", _adjust_spend, schema=ADJUST_SPEND_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "add_transaction",
+        _add_transaction,
+        schema=ADD_TRANSACTION_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
     )
     hass.services.async_register(
         DOMAIN,

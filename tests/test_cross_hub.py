@@ -209,13 +209,24 @@ async def test_overview_and_transactions_merge_both_hubs():
     await _ws_transactions(hass, connection, {"id": 2, "card": CARD_B})
     payload = connection.results[0][1]
     assert payload["shared"] is True
+    # The current month is the default view, so the previous-month correction
+    # is reachable by moving the month selector instead of being mixed in.
+    assert payload["month"] == "2026-12"
+    assert payload["months"] == ["2026-12", "2026-11"]
     rows = {row["merchant"]: row for row in payload["transactions"]}
-    assert set(rows) == {"스타벅스 역삼", "서울아동병원", "수동 실적 보정"}
+    assert set(rows) == {"스타벅스 역삼", "서울아동병원"}
     assert rows["스타벅스 역삼"]["card_slug"] == CARD_B
     assert rows["스타벅스 역삼"]["card_name"] == "가족 카드"
     assert rows["스타벅스 역삼"]["benefit"] == 400
     assert rows["서울아동병원"]["card_slug"] == CARD_A
     assert rows["서울아동병원"]["benefit"] == 435
+
+    connection = Connection()
+    await _ws_transactions(
+        hass, connection, {"id": 3, "card": CARD_B, "month": "2026-11"}
+    )
+    previous = connection.results[0][1]["transactions"]
+    assert [row["merchant"] for row in previous] == ["수동 실적 보정"]
 
 
 @pytest.mark.asyncio

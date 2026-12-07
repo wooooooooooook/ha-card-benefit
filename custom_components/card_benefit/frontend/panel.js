@@ -69,6 +69,25 @@ function formatTime(value) {
   });
 }
 
+// A datetime-local input carries the browser's wall clock. It is turned into an
+// absolute ISO timestamp so the integration reads it in the card's timezone.
+function toLocalInput(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  const pad = (number) => String(number).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(
+    date.getDate()
+  )}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function fromLocalInput(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toISOString();
+}
+
 class CardBenefitPanel extends HTMLElement {
   constructor() {
     super();
@@ -90,6 +109,22 @@ class CardBenefitPanel extends HTMLElement {
     this._templates = [];
     this._cardSettings = {};
     this._rulesStatus = "";
+    // Month view, filters and the add/edit sheets of the transaction tab.
+    this._month = "";
+    this._months = [];
+    this._currentMonth = "";
+    this._stats = { count: 0, uncategorized: 0, zero_benefit: 0 };
+    this._search = "";
+    this._onlyUncategorized = false;
+    this._onlyZero = false;
+    this._adding = null;
+    this._confirmDelete = false;
+    this._logs = null;
+    this._logsStatus = "";
+    this._logsOpen = false;
+    this._testResults = {};
+    this._quoteResult = null;
+    this._quoteStatus = "";
   }
 
   set hass(hass) {
@@ -170,7 +205,7 @@ class CardBenefitPanel extends HTMLElement {
     );
   }
 
-  async _loadTransactions() {
+  async _loadTransactions(month) {
     this._card = this._leader(this._card);
     if (!this._card) {
       this._transactions = [];
@@ -178,17 +213,35 @@ class CardBenefitPanel extends HTMLElement {
       this._render();
       return;
     }
+    if (month !== undefined && month !== null) this._month = month;
     try {
       const data = await this._ws({
         type: "card_benefit/transactions",
         card: this._card,
+        ...(this._month ? { month: this._month } : {}),
       });
       this._transactions = data.transactions || [];
+      this._month = data.month || this._month;
+      this._months = data.months || [];
+      this._currentMonth = data.current_month || this._month;
+      this._stats = data.stats || { count: 0, uncategorized: 0, zero_benefit: 0 };
       this._selected = null;
+      this._confirmDelete = false;
       this._render();
     } catch (err) {
       this._status = `거래 불러오기 실패: ${err.message || err}`;
       this._render();
+    }
+  }
+
+  async _refreshOverviewQuiet() {
+    // The status cards and the 미분류 badge live on the other tab, so they are
+    // refreshed after an edit without switching the screen.
+    try {
+      const data = await this._ws({ type: "card_benefit/overview" });
+      this._overview = data.cards || [];
+    } catch (err) {
+      /* the transaction view already shows its own status */
     }
   }
 
@@ -282,12 +335,14 @@ class CardBenefitPanel extends HTMLElement {
           this._tab = tab;
           this._status = "";
           this._rulesStatus = "";
+          this._selected = null;
+          this._adding = null;
+          this._confirmDelete = false;
           if (tab === "overview") {
             await this._loadOverview();
           } else if (tab === "rules") {
             await this._loadRules();
           } else {
-            this._selected = null;
             await this._loadTransactions();
           }
         });
@@ -448,6 +503,9 @@ class CardBenefitPanel extends HTMLElement {
     const rate = Math.min(100, Math.max(0, Number(card?.benefit_rate || 0)));
     const transactions = Number(card?.discount_count || 0);
     const unparsed = Number(card?.unparsed || 0);
+    const noMatch = Number(card?.unparsed_no_match || 0);
+    const logCount = unparsed + noMatch;
+    const uncategorized = Number(card?.uncategorized || 0);
     const previous = Number(card?.previous_month_spend || 0);
     const tierMin = Number(card?.tier_min_spend || 0);
     const qualified = Boolean(card?.qualified);
@@ -469,6 +527,9 @@ class CardBenefitPanel extends HTMLElement {
     const services = Object.values(card?.services || {});
     const serviceCards = services
       .map((service) => this._renderOverviewService(service))
+      .join("");
+    const quoteChannels = Object.entries(CHANNEL_LABELS)
+      .map(([value, label]) => `<option value="${value}">${label}</option>`)
       .join("");
     const computedBenefit = Math.min(
       limit,
@@ -586,6 +647,20 @@ class CardBenefitPanel extends HTMLElement {
         .approx { color: var(--secondary-text-color); }
         .empty { padding: 28px; border-radius: 12px; background: var(--card-background-color); color: var(--secondary-text-color); }
         .empty.small { padding: 8px 0; background: transparent; }
+        .badge-alert { display: flex; flex-wrap: wrap; gap: 2px 14px; justify-content: space-between; align-items: baseline; width: 100%; margin-top: 14px; padding: 14px 16px; border: 1px solid var(--warning-color, #ffa600); border-left-width: 4px; border-radius: 12px; background: var(--card-background-color); color: var(--primary-text-color); text-align: left; cursor: pointer; }
+        .badge-alert strong { font-size: 14px; font-weight: 500; }
+        .badge-alert span { color: var(--secondary-text-color); font-size: 12px; }
+        .quote-card { margin-top: 14px; border: 1px solid var(--divider-color); border-radius: 12px; background: var(--card-background-color); overflow: hidden; }
+        .quote-card > summary { cursor: pointer; padding: 14px 16px; background: var(--secondary-background-color); display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; }
+        .quote-card > summary strong { font-size: 14px; font-weight: 500; }
+        .quote-card > summary span { color: var(--secondary-text-color); font-size: 12px; }
+        .quote-card form { display: flex; flex-wrap: wrap; gap: 8px; padding: 14px 16px 0; }
+        .quote-card form input, .quote-card form select { flex: 1 1 140px; min-width: 0; font: inherit; color: var(--primary-text-color); background: var(--card-background-color); border: 1px solid var(--divider-color); border-radius: 8px; padding: 8px 10px; }
+        .quote-card form button { flex: 0 0 auto; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--primary-color); background: var(--primary-color); color: var(--text-primary-color); cursor: pointer; }
+        .quote-result { padding: 12px 16px 16px; }
+        .quote-line { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
+        .quote-line strong { font-size: 20px; font-weight: 600; color: var(--primary-color); }
+        .quote-line span { color: var(--secondary-text-color); font-size: 12px; }
         @media (max-width: 760px) {
           .wrap { padding: 16px 10px 48px; }
           .hero-value { font-size: 28px; }
@@ -632,6 +707,24 @@ class CardBenefitPanel extends HTMLElement {
                   }
                 </section>
                 ${groupNote}
+                ${
+                  uncategorized > 0
+                    ? `<button class="badge-alert" id="go-uncategorized">
+                        <strong>미분류 거래 ${uncategorized}건</strong>
+                        <span>카테고리를 지정하면 혜택이 더 정확해집니다 · 눌러서 정리</span>
+                      </button>`
+                    : ""
+                }
+                <details class="quote-card" open>
+                  <summary><strong>결제 전 예상 조회</strong><span>가맹점과 금액으로 지금 결제할 때의 혜택을 계산합니다</span></summary>
+                  <form id="quote-form">
+                    <input id="quote-merchant" type="text" placeholder="가맹점" aria-label="가맹점">
+                    <input id="quote-amount" type="number" inputmode="numeric" placeholder="금액" aria-label="금액">
+                    <select id="quote-channel" aria-label="채널">${quoteChannels}</select>
+                    <button type="submit">조회</button>
+                  </form>
+                  <div class="quote-result" id="quote-result">${this._quoteResultHtml()}</div>
+                </details>
                 <div class="stats">
                   <div class="stat"><span>전월 실적</span><strong>${this._won(
                     previous
@@ -651,11 +744,13 @@ class CardBenefitPanel extends HTMLElement {
                   <div class="stat"><span>이번 달 혜택 거래</span><strong>${transactions.toLocaleString(
                     "ko-KR"
                   )}건</strong><small>${escapeHtml(lastText)}</small></div>
-                  <div class="stat"><span>파싱 실패 알림</span><strong>${unparsed.toLocaleString(
+                  <div class="stat"><span>인식 실패 알림</span><strong>${logCount.toLocaleString(
                     "ko-KR"
                   )}건</strong><small>${escapeHtml(
                     card.last_error || "최근 오류 없음"
-                  )}</small></div>
+                  )}</small>
+                    <div class="adjust"><button id="go-logs">로그 보기</button></div>
+                  </div>
                 </div>
                 <div class="section-head"><h2>서비스별 한도</h2><span>${escapeHtml(
                   card.brand || ""
@@ -676,6 +771,7 @@ class CardBenefitPanel extends HTMLElement {
         this._card = this._leader(event.target.value);
         this._status = "";
         this._selected = null;
+        this._adding = null;
         await this._loadOverview();
       });
     }
@@ -700,6 +796,25 @@ class CardBenefitPanel extends HTMLElement {
         event.preventDefault();
         await this._adjustSpend();
       });
+    }
+    const quoteForm = this.shadowRoot.getElementById("quote-form");
+    if (quoteForm) {
+      quoteForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        await this._quote();
+      });
+    }
+    const goUncategorized = this.shadowRoot.getElementById("go-uncategorized");
+    if (goUncategorized) {
+      goUncategorized.addEventListener("click", () =>
+        this._goTransactions({ uncategorized: true })
+      );
+    }
+    const goLogs = this.shadowRoot.getElementById("go-logs");
+    if (goLogs) {
+      goLogs.addEventListener("click", () =>
+        this._goTransactions({ logs: true })
+      );
     }
     this._attachTabs();
   }
@@ -731,6 +846,93 @@ class CardBenefitPanel extends HTMLElement {
     await this._loadOverview();
   }
 
+  _visibleTransactions() {
+    const term = String(this._search || "").trim().toLowerCase();
+    return this._transactions.filter((tx) => {
+      if (term && !String(tx.merchant || "").toLowerCase().includes(term)) {
+        return false;
+      }
+      const categories = tx.categories || [];
+      const adjustment = (tx.tags || []).includes("adjustment");
+      if (this._onlyUncategorized && (categories.length || adjustment)) {
+        return false;
+      }
+      if (this._onlyZero && Number(tx.benefit || 0) > 0) return false;
+      return true;
+    });
+  }
+
+  _renderRow(tx, shared) {
+    const categories = (tx.categories || [])
+      .map((category) => this._categoryName(category))
+      .join(", ");
+    const uncategorized = !(tx.categories || []).length;
+    return `<tr data-id="${escapeHtml(tx.id)}"${
+      uncategorized ? ' class="warn"' : ""
+    }>
+          <td>${escapeHtml(formatTime(tx.occurred_at))}</td>
+          ${
+            shared
+              ? `<td>${escapeHtml(
+                  tx.card_name || this._cardName(tx.card_slug || this._card)
+                )}</td>`
+              : ""
+          }
+          <td>${escapeHtml(tx.merchant)}</td>
+          <td class="amount">${this._amount(tx)}</td>
+          <td class="amount">${this._won(tx.benefit_base)}</td>
+          <td class="amount benefit">${this._won(tx.benefit)}</td>
+          <td>${
+            escapeHtml(categories) || '<span class="muted">미분류</span>'
+          }</td>
+          <td>${escapeHtml(this._summary(tx))}</td>
+        </tr>`;
+  }
+
+  _renderFilterSummary(count) {
+    const stats = this._stats || {};
+    const parts = [
+      `전체 ${Number(stats.count || 0)}건`,
+      `표시 ${count}건`,
+    ];
+    if (Number(stats.uncategorized || 0) > 0) {
+      parts.push(`미분류 ${stats.uncategorized}건`);
+    }
+    if (Number(stats.zero_benefit || 0) > 0) {
+      parts.push(`혜택 0원 ${stats.zero_benefit}건`);
+    }
+    return parts.join(" · ");
+  }
+
+  _renderRows() {
+    const tbody = this.shadowRoot.getElementById("tx-body");
+    if (!tbody) return;
+    const shared = Boolean(this._group(this._card)?.shared);
+    const rows = this._visibleTransactions();
+    tbody.innerHTML = rows.length
+      ? rows.map((tx) => this._renderRow(tx, shared)).join("")
+      : `<tr class="empty-row"><td colspan="${
+          shared ? 8 : 7
+        }">조건에 맞는 거래가 없습니다.</td></tr>`;
+    const summary = this.shadowRoot.getElementById("tx-summary");
+    if (summary) summary.textContent = this._renderFilterSummary(rows.length);
+  }
+
+  _monthLabel() {
+    const label = this._month || this._currentMonth;
+    if (!label) return "-";
+    const [year, month] = String(label).split("-");
+    return `${year}-${String(month).padStart(2, "0")}`;
+  }
+
+  _monthStep(delta) {
+    const index = this._months.indexOf(this._month);
+    if (index < 0) return;
+    const next = index + delta;
+    if (next < 0 || next >= this._months.length) return;
+    this._loadTransactions(this._months[next]);
+  }
+
   _render() {
     if (!this._hass) return;
     if (this._tab === "overview") {
@@ -745,34 +947,10 @@ class CardBenefitPanel extends HTMLElement {
     const options = this._cardOptions();
     const group = this._group(this._card);
     const shared = Boolean(group && group.shared);
-    const cardCell = (tx) =>
-      shared
-        ? `<td>${escapeHtml(
-            tx.card_name || this._cardName(tx.card_slug || this._card)
-          )}</td>`
-        : "";
-
-    const rows = this._transactions
-      .map((tx) => {
-        const categories = (tx.categories || [])
-          .map((category) => this._categoryName(category))
-          .join(", ");
-        return `<tr data-id="${escapeHtml(tx.id)}"${
-          this._selected && this._selected.id === tx.id ? ' class="selected"' : ""
-        }>
-          <td>${escapeHtml(formatTime(tx.occurred_at))}</td>
-          ${cardCell(tx)}
-          <td>${escapeHtml(tx.merchant)}</td>
-          <td class="amount">${this._amount(tx)}</td>
-          <td class="amount">${this._won(tx.benefit_base)}</td>
-          <td class="amount benefit">${this._won(tx.benefit)}</td>
-          <td>${escapeHtml(categories) || "-"}</td>
-          <td>${escapeHtml(this._summary(tx))}</td>
-        </tr>`;
-      })
-      .join("");
-
-    const editor = this._selected ? this._renderEditor(this._selected) : "";
+    const monthIndex = this._months.indexOf(this._month);
+    const older = monthIndex >= 0 && monthIndex < this._months.length - 1;
+    const newer = monthIndex > 0;
+    const rows = this._visibleTransactions();
 
     this.shadowRoot.innerHTML = `
       <style>
@@ -789,8 +967,8 @@ class CardBenefitPanel extends HTMLElement {
         }
         .wrap { box-sizing: border-box; width: 100%; max-width: 1100px; margin: 0 auto; padding: 24px 16px 64px; }
         h1 { font-size: 24px; font-weight: 500; margin: 0 0 16px; }
-        .toolbar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 8px; }
-        select, button {
+        .toolbar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 10px; }
+        select, button, input, textarea {
           font: inherit; color: var(--primary-text-color);
           background: var(--card-background-color);
           border: 1px solid var(--divider-color);
@@ -798,12 +976,24 @@ class CardBenefitPanel extends HTMLElement {
           max-width: 100%;
         }
         button { cursor: pointer; }
+        button:disabled { opacity: 0.4; cursor: default; }
         button.primary { background: var(--primary-color); color: var(--text-primary-color); border-color: var(--primary-color); }
+        button.danger { color: var(--error-color); }
+        button.icon { padding: 2px 10px; border-color: transparent; background: transparent; font-size: 22px; line-height: 1; }
         .tabs { display: flex; gap: 4px; max-width: 100%; overflow-x: auto; margin: 0 0 20px; padding: 4px; background: var(--secondary-background-color); border-radius: 8px; }
         .tabs button { border: 0; background: transparent; padding: 8px 16px; border-radius: 6px; color: var(--secondary-text-color); white-space: nowrap; }
         .tabs button.active { background: var(--card-background-color); color: var(--primary-text-color); box-shadow: 0 1px 2px rgb(0 0 0 / 12%); font-weight: 500; }
-        .hint { color: var(--secondary-text-color); font-size: 13px; margin: 8px 0 20px; }
+        .hint { color: var(--secondary-text-color); font-size: 13px; margin: 8px 0 16px; }
         .status { min-height: 20px; color: var(--secondary-text-color); font-size: 13px; margin: 8px 0; }
+        .month-nav { display: inline-flex; align-items: center; gap: 6px; padding: 3px; border-radius: 8px; background: var(--secondary-background-color); }
+        .month-nav button { border: 0; background: transparent; padding: 6px 10px; border-radius: 6px; }
+        .month-nav button:not(:disabled):hover { background: var(--card-background-color); }
+        .month-nav strong { font-size: 14px; font-weight: 500; min-width: 74px; text-align: center; }
+        .filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+        .filters input[type="search"] { flex: 1 1 200px; box-sizing: border-box; }
+        label.chip { display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; border-radius: 999px; border: 1px solid var(--divider-color); background: var(--card-background-color); font-size: 13px; cursor: pointer; white-space: nowrap; }
+        label.chip.on { background: var(--primary-color); color: var(--text-primary-color); border-color: var(--primary-color); }
+        label.chip input { margin: 0; }
         .table-wrap { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; overscroll-behavior-x: contain; margin-bottom: 4px; }
         table { width: 100%; min-width: 780px; border-collapse: collapse; background: var(--card-background-color); border-radius: 8px; }
         th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--divider-color); font-size: 14px; white-space: nowrap; }
@@ -811,22 +1001,75 @@ class CardBenefitPanel extends HTMLElement {
         tbody tr { cursor: pointer; }
         tbody tr:hover { background: var(--secondary-background-color); }
         tbody tr.selected { background: var(--secondary-background-color); }
+        tbody tr.warn td:first-child { box-shadow: inset 3px 0 0 var(--warning-color, #ffa600); }
+        tr.empty-row td { color: var(--secondary-text-color); cursor: default; }
         .amount { text-align: right; white-space: nowrap; }
         .benefit { color: var(--success-color, #43a047); font-weight: 500; }
+        .muted { color: var(--secondary-text-color); }
         .empty { padding: 24px; color: var(--secondary-text-color); }
-        .editor { margin-top: 24px; padding: 20px; background: var(--card-background-color); border-radius: 8px; }
-        .editor h2 { font-size: 18px; font-weight: 500; margin: 0 0 4px; }
-        .editor .merchant { color: var(--secondary-text-color); margin-bottom: 16px; }
-        .editor .rate { color: var(--secondary-text-color); font-size: 13px; margin: -12px 0 16px; }
+        .empty.small { padding: 12px 0; }
         .approx { color: var(--secondary-text-color); font-size: 13px; }
-        .field { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 12px 0; }
+        .field { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 12px 0; align-items: center; }
         .field > span { width: 80px; color: var(--secondary-text-color); font-size: 14px; }
-        label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; }
-        .actions { display: flex; gap: 8px; margin-top: 16px; }
+        .field.column { align-items: flex-start; }
+        .field textarea { flex: 1 1 240px; width: 100%; box-sizing: border-box; resize: vertical; }
+        .field > input, .field > select { flex: 0 1 220px; min-width: 0; }
+        .field .checks { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; gap: 6px 14px; }
+        label.check { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; white-space: nowrap; }
+        label.check input { flex: none; width: auto; padding: 0; margin: 0; }
+        .checks { display: flex; flex-wrap: wrap; gap: 6px 14px; }
+        .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
         .scroll-hint { display: none; color: var(--secondary-text-color); font-size: 12px; margin: 0 0 6px; }
+        .diag { margin-top: 26px; border: 1px solid var(--divider-color); border-radius: 10px; background: var(--card-background-color); overflow: hidden; }
+        .diag > summary { cursor: pointer; padding: 14px 16px; font-weight: 500; display: flex; gap: 10px; justify-content: space-between; align-items: center; background: var(--secondary-background-color); }
+        .diag > summary small { color: var(--secondary-text-color); font-weight: 400; }
+        .diag-body { padding: 14px 16px; }
+        .diag-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+        .diag-actions button { padding: 6px 10px; font-size: 13px; }
+        .log-row { padding: 12px 0; border-bottom: 1px solid var(--divider-color); }
+        .log-row:last-child { border-bottom: 0; }
+        .log-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+        .log-head small { color: var(--secondary-text-color); font-size: 12px; }
+        .log-raw { margin: 6px 0 8px; padding: 8px 10px; border-radius: 8px; background: var(--secondary-background-color); font-size: 12px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; }
+        .log-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+        .log-actions button { padding: 6px 10px; font-size: 12px; }
+        .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; background: var(--secondary-background-color); color: var(--secondary-text-color); font-size: 11px; }
+        .overlay {
+          position: fixed; inset: 0; z-index: 120;
+          display: flex; align-items: flex-end; justify-content: center;
+          background: rgb(0 0 0 / 45%);
+        }
+        .sheet {
+          box-sizing: border-box; width: 100%; max-width: 620px; max-height: 90vh;
+          overflow-y: auto; -webkit-overflow-scrolling: touch;
+          background: var(--card-background-color); color: var(--primary-text-color);
+          border-radius: 16px 16px 0 0; padding: 18px 16px calc(18px + env(safe-area-inset-bottom)); box-shadow: 0 -4px 24px rgb(0 0 0 / 24%);
+        }
+        .sheet-head { display: flex; gap: 12px; justify-content: space-between; align-items: flex-start; }
+        .sheet-head h2 { font-size: 18px; font-weight: 500; margin: 0; }
+        .sheet-sub { color: var(--secondary-text-color); font-size: 13px; margin-top: 4px; }
+        .sheet-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+        .sheet-actions .grow { flex: 1 1 auto; }
+        .danger-box { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--error-color); background: var(--secondary-background-color); font-size: 13px; }
+        .danger-box div { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+        .segmented { display: inline-flex; gap: 4px; padding: 3px; border-radius: 8px; background: var(--secondary-background-color); margin: 6px 0 -4px; }
+        .segmented button { border: 0; background: transparent; padding: 7px 14px; border-radius: 6px; color: var(--secondary-text-color); }
+        .segmented button.active { background: var(--card-background-color); color: var(--primary-text-color); font-weight: 500; }
+        .preview { margin: 4px 0 8px; }
+        .preview-card { display: grid; gap: 3px; padding: 10px 12px; border-radius: 8px; background: var(--secondary-background-color); font-size: 13px; }
+        .preview-card div { display: flex; gap: 10px; justify-content: space-between; align-items: baseline; }
+        .preview-card small { color: var(--secondary-text-color); font-size: 12px; }
+        .preview-note { color: var(--secondary-text-color); font-size: 12px; line-height: 1.5; padding: 4px 0; }
+        .preview-note.error { color: var(--error-color); }
+        @media (min-width: 761px) {
+          .overlay { align-items: center; padding: 24px; }
+          .sheet { border-radius: 16px; }
+        }
         @media (max-width: 760px) {
           .wrap { padding: 16px 10px 48px; }
           .scroll-hint { display: block; }
+          .field > span { width: 100%; }
+          .field input, .field select { flex: 1 1 100%; }
         }
       </style>
       <div class="wrap">
@@ -834,13 +1077,33 @@ class CardBenefitPanel extends HTMLElement {
         ${this._tabs("transactions")}
         <div class="toolbar">
           <select id="card">${options}</select>
+          <div class="month-nav">
+            <button id="month-prev" title="이전 달"${older ? "" : " disabled"}>◀</button>
+            <strong id="month-label">${escapeHtml(this._monthLabel())}</strong>
+            <button id="month-next" title="다음 달"${newer ? "" : " disabled"}>▶</button>
+          </div>
+          <button class="primary" id="add-transaction">+ 누락 거래 추가</button>
           <button id="refresh">새로고침</button>
         </div>
-        <p class="hint">행을 선택해 채널·태그·카테고리를 바꿉니다. 카테고리를 바꾸면 같은 가맹점 거래에 함께 적용되고, 그 가맹점은 이후 알림에서도 그 카테고리로 분류됩니다.${
+        <p class="hint">행을 눌러 채널·태그·카테고리를 바꾸거나 삭제합니다. 카테고리를 바꾸면 같은 가맹점 거래에 함께 적용되고, 그 가맹점은 이후 알림에서도 그 카테고리로 분류됩니다.${
           shared
             ? " 한도 공유 그룹의 거래는 카드 열에서 어느 카드로 결제했는지 보여줍니다."
             : ""
         }</p>
+        <div class="filters">
+          <input id="search" type="search" value="${escapeHtml(
+            this._search
+          )}" placeholder="가맹점 검색" aria-label="가맹점 검색">
+          <label class="chip${this._onlyUncategorized ? " on" : ""}"><input type="checkbox" id="only-uncategorized"${
+            this._onlyUncategorized ? " checked" : ""
+          }>미분류만</label>
+          <label class="chip${this._onlyZero ? " on" : ""}"><input type="checkbox" id="only-zero"${
+            this._onlyZero ? " checked" : ""
+          }>혜택 0원만</label>
+        </div>
+        <div class="status" id="tx-summary">${escapeHtml(
+          this._renderFilterSummary(rows.length)
+        )}</div>
         <div class="status">${escapeHtml(this._status)}</div>
         ${
           this._cards.length
@@ -848,24 +1111,58 @@ class CardBenefitPanel extends HTMLElement {
                <div class="table-wrap"><table><thead><tr><th>일시</th>${
                  shared ? "<th>카드</th>" : ""
                }<th>가맹점</th><th class="amount">금액</th><th class="amount">혜택적용금액</th><th class="amount">혜택</th><th>카테고리</th><th>태그</th></tr></thead>
-               <tbody>${rows}</tbody></table></div>
-               ${rows ? "" : '<div class="empty">저장된 거래가 없습니다. 알림을 받거나 누락 알림을 입력하세요.</div>'}`
+               <tbody id="tx-body">${
+                 rows.length
+                   ? rows.map((tx) => this._renderRow(tx, shared)).join("")
+                   : `<tr class="empty-row"><td colspan="${
+                       shared ? 8 : 7
+                     }">${this._monthLabel()}에 저장된 거래가 없습니다. “+ 누락 거래 추가”로 알림을 붙여넣거나 직접 입력하세요.</td></tr>`
+               }</tbody></table></div>`
             : '<div class="empty">설정된 카드가 없습니다. 통합에서 카드를 먼저 추가하세요.</div>'
         }
-        ${editor}
+        ${
+          this._cards.length
+            ? `<details class="diag" id="diagnostics"${
+                this._logsOpen ? " open" : ""
+              }>
+                <summary><span>진단 · 인식 실패 알림</span><small id="diag-count">${
+                  this._logs ? `${this._logs.length}건` : ""
+                }</small></summary>
+                <div class="diag-body">
+                  <p class="hint">카드 문자를 읽지 못해 저장되지 않은 최근 알림입니다. 원문 그대로 거래를 추가하거나, 템플릿이 읽는지 시험해 보세요.</p>
+                  <div class="diag-actions">
+                    <button id="diag-refresh">로그 새로고침</button>
+                    <button id="diag-clear" class="danger">로그 비우기</button>
+                  </div>
+                  <div id="diag-list">${this._renderLogList()}</div>
+                </div>
+              </details>`
+            : ""
+        }
+        ${this._selected ? this._renderEditorModal(this._selected) : ""}
+        ${this._adding ? this._renderAddModal() : ""}
       </div>
     `;
 
-    const cardSelect = this.shadowRoot.getElementById("card");
+    this._attachTransactionsEvents();
+  }
+
+  _attachTransactionsEvents() {
+    const root = this.shadowRoot;
+    const cardSelect = root.getElementById("card");
     if (cardSelect) {
       cardSelect.addEventListener("change", async (event) => {
         this._card = this._leader(event.target.value);
         this._status = "";
+        this._selected = null;
+        this._adding = null;
+        this._logs = null;
+        this._month = "";
         await this._loadTransactions();
       });
     }
 
-    const refresh = this.shadowRoot.getElementById("refresh");
+    const refresh = root.getElementById("refresh");
     if (refresh) {
       refresh.addEventListener("click", async () => {
         this._status = "";
@@ -873,44 +1170,155 @@ class CardBenefitPanel extends HTMLElement {
       });
     }
 
-    const rules = this.shadowRoot.getElementById("rules");
-    if (rules) {
-      rules.addEventListener("click", async () => {
-        this._tab = "rules";
-        this._rulesStatus = "";
-        await this._loadRules();
+    const prev = root.getElementById("month-prev");
+    if (prev) {
+      prev.addEventListener("click", () => this._monthStep(1));
+    }
+    const next = root.getElementById("month-next");
+    if (next) {
+      next.addEventListener("click", () => this._monthStep(-1));
+    }
+
+    const add = root.getElementById("add-transaction");
+    if (add) {
+      add.addEventListener("click", () => this._openAdd("paste"));
+    }
+
+    const search = root.getElementById("search");
+    if (search) {
+      search.addEventListener("input", (event) => {
+        this._search = event.target.value;
+        this._renderRows();
       });
     }
 
-    this.shadowRoot.querySelectorAll("tbody tr").forEach((row) => {
-      row.addEventListener("click", () => {
-        this._selected = this._transactions.find(
-          (transaction) => transaction.id === row.dataset.id
-        );
+    const onlyUncat = root.getElementById("only-uncategorized");
+    if (onlyUncat) {
+      onlyUncat.addEventListener("change", (event) => {
+        this._onlyUncategorized = event.target.checked;
+        const chip = event.target.closest("label.chip");
+        if (chip) chip.classList.toggle("on", this._onlyUncategorized);
+        this._renderRows();
+      });
+    }
+
+    const onlyZero = root.getElementById("only-zero");
+    if (onlyZero) {
+      onlyZero.addEventListener("change", (event) => {
+        this._onlyZero = event.target.checked;
+        const chip = event.target.closest("label.chip");
+        if (chip) chip.classList.toggle("on", this._onlyZero);
+        this._renderRows();
+      });
+    }
+
+    const table = root.querySelector(".table-wrap");
+    if (table) {
+      table.addEventListener("click", (event) => {
+        const row = event.target.closest("tr[data-id]");
+        if (!row) return;
+        this._selected =
+          this._transactions.find((tx) => tx.id === row.dataset.id) || null;
+        this._confirmDelete = false;
         this._status = "";
         this._render();
       });
-    });
+    }
 
-    const save = this.shadowRoot.getElementById("save");
+    const diag = root.getElementById("diagnostics");
+    if (diag) {
+      diag.addEventListener("toggle", () => {
+        this._logsOpen = diag.open;
+        if (diag.open && this._logs === null) this._loadLogs();
+      });
+    }
+
+    const diagRefresh = root.getElementById("diag-refresh");
+    if (diagRefresh) {
+      diagRefresh.addEventListener("click", () => this._loadLogs());
+    }
+
+    const diagClear = root.getElementById("diag-clear");
+    if (diagClear) {
+      diagClear.addEventListener("click", () => this._clearLogs());
+    }
+
+    const diagList = root.getElementById("diag-list");
+    if (diagList) {
+      diagList.addEventListener("click", (event) => {
+        const addButton = event.target.closest("[data-log-add]");
+        if (addButton) {
+          this._addFromLog(addButton.dataset.logAdd);
+          return;
+        }
+        const testButton = event.target.closest("[data-log-test]");
+        if (testButton) {
+          this._testLogTemplate(testButton.dataset.logTest);
+        }
+      });
+    }
+
+    this._attachEditorEvents();
+    this._attachAddEvents();
+    this._attachTabs();
+  }
+
+  _attachEditorEvents() {
+    const root = this.shadowRoot;
+    if (!this._selected) return;
+    const save = root.getElementById("save");
     if (save) {
       save.addEventListener("click", async () => {
         await this._save();
       });
     }
-
-    const cancel = this.shadowRoot.getElementById("cancel");
+    const cancel = root.getElementById("cancel");
     if (cancel) {
       cancel.addEventListener("click", () => {
         this._selected = null;
+        this._confirmDelete = false;
         this._status = "";
         this._render();
       });
     }
-    this._attachTabs();
+    const close = root.getElementById("editor-close");
+    if (close) {
+      close.addEventListener("click", () => {
+        this._selected = null;
+        this._confirmDelete = false;
+        this._render();
+      });
+    }
+    const overlay = root.getElementById("editor-overlay");
+    if (overlay) {
+      overlay.addEventListener("click", (event) => {
+        if (event.target !== overlay) return;
+        this._selected = null;
+        this._confirmDelete = false;
+        this._render();
+      });
+    }
+    const remove = root.getElementById("delete");
+    if (remove) {
+      remove.addEventListener("click", () => {
+        this._confirmDelete = true;
+        this._render();
+      });
+    }
+    const confirm = root.getElementById("delete-confirm");
+    if (confirm) {
+      confirm.addEventListener("click", () => this._deleteTransaction());
+    }
+    const keep = root.getElementById("delete-cancel");
+    if (keep) {
+      keep.addEventListener("click", () => {
+        this._confirmDelete = false;
+        this._render();
+      });
+    }
   }
 
-  _renderEditor(tx) {
+  _renderEditorModal(tx) {
     const channel = this._channel(tx);
     const flags = new Set(this._flags(tx));
     const categories = new Set(tx.categories || []);
@@ -920,7 +1328,9 @@ class CardBenefitPanel extends HTMLElement {
     const channelOptions = Object.entries(CHANNEL_LABELS)
       .map(
         ([value, label]) =>
-          `<option value="${value}"${value === channel ? " selected" : ""}>${label}</option>`
+          `<option value="${value}"${
+            value === channel ? " selected" : ""
+          }>${label}</option>`
       )
       .join("");
 
@@ -938,30 +1348,703 @@ class CardBenefitPanel extends HTMLElement {
         (category) =>
           `<label class="check"><input type="checkbox" data-category="${escapeHtml(
             category.id
-          )}"${categories.has(category.id) ? " checked" : ""}>${escapeHtml(
-            category.name
-          )}</label>`
+          )}"${
+            categories.has(category.id) ? " checked" : ""
+          }>${escapeHtml(category.name)}</label>`
       )
       .join("");
 
+    const deleteBlock = this._confirmDelete
+      ? `<div class="danger-box">
+          이 거래를 원장에서 삭제할까요? 되돌릴 수 없습니다.
+          <div>
+            <button class="danger" id="delete-confirm">삭제 확정</button>
+            <button id="delete-cancel">취소</button>
+          </div>
+        </div>`
+      : `<button class="danger" id="delete">삭제</button>`;
+
     return `
-      <div class="editor">
-        <h2>${escapeHtml(tx.merchant)}</h2>
-        <div class="merchant">${shared ? `${escapeHtml(cardName)} · ` : ""}${escapeHtml(
-          formatTime(tx.occurred_at)
-        )} · ${this._amount(tx)} · 혜택 ${this._won(
-          tx.benefit
-        )}</div>
-        ${this._exchangeNote(tx)}
-        <div class="field"><span>채널</span><select id="channel">${channelOptions}</select></div>
-        <div class="field"><span>태그</span>${flagInputs}</div>
-        <div class="field"><span>카테고리</span>${categoryInputs}</div>
-        <div class="actions">
-          <button class="primary" id="save">저장</button>
-          <button id="cancel">취소</button>
+      <div class="overlay" id="editor-overlay">
+        <div class="sheet" role="dialog" aria-modal="true" aria-label="거래 편집">
+          <div class="sheet-head">
+            <div>
+              <h2>${escapeHtml(tx.merchant)}</h2>
+              <div class="sheet-sub">${
+                shared ? `${escapeHtml(cardName)} · ` : ""
+              }${escapeHtml(formatTime(tx.occurred_at))} · ${this._amount(
+                tx
+              )} · 혜택 ${this._won(tx.benefit)}</div>
+            </div>
+            <button class="icon" id="editor-close" aria-label="닫기">×</button>
+          </div>
+          ${this._exchangeNote(tx)}
+          <div class="field"><span>채널</span><select id="channel">${channelOptions}</select></div>
+          <div class="field"><span>태그</span><div class="checks">${flagInputs}</div></div>
+          <div class="field"><span>카테고리</span><div class="checks">${
+            categoryInputs || '<span class="muted">카테고리가 없습니다.</span>'
+          }</div></div>
+          <div class="sheet-actions">
+            <button class="primary grow" id="save">저장</button>
+            <button id="cancel">취소</button>
+            ${deleteBlock}
+          </div>
         </div>
       </div>
     `;
+  }
+
+  _openAdd(mode = "paste", prefill = {}) {
+    if (!this._cards.length) {
+      this._status = "카드를 먼저 추가하세요.";
+      this._render();
+      return;
+    }
+    const members = (this._group(this._card)?.members || []).map(
+      (member) => member.slug
+    );
+    const fallback =
+      this._cards.find((card) => members.includes(card.slug)) || this._cards[0];
+    this._adding = {
+      mode,
+      card: prefill.card || (fallback ? fallback.slug : this._card),
+      message: prefill.message || "",
+      posted_at: toLocalInput(prefill.posted_at),
+      merchant: prefill.merchant || "",
+      amount: prefill.amount || "",
+      at: toLocalInput(new Date().toISOString()),
+      channel: "offline",
+      categories: [],
+      flags: [],
+      preview: null,
+      previewStatus: "",
+      status: "",
+      busy: false,
+    };
+    this._status = "";
+    this._render();
+  }
+
+  _closeAdd() {
+    this._adding = null;
+    this._render();
+  }
+
+  _renderAddModal() {
+    const adding = this._adding;
+    const cardOptions = this._cards
+      .map(
+        (card) =>
+          `<option value="${escapeHtml(card.slug)}"${
+            card.slug === adding.card ? " selected" : ""
+          }>${escapeHtml(card.name)}</option>`
+      )
+      .join("");
+    const modeButtons = [
+      ["paste", "알림 원문"],
+      ["manual", "직접 입력"],
+    ]
+      .map(
+        ([value, label]) =>
+          `<button type="button" class="seg${
+            adding.mode === value ? " active" : ""
+          }" data-add-mode="${value}">${label}</button>`
+      )
+      .join("");
+    const channelOptions = Object.entries(CHANNEL_LABELS)
+      .map(
+        ([value, label]) =>
+          `<option value="${value}"${
+            value === adding.channel ? " selected" : ""
+          }>${label}</option>`
+      )
+      .join("");
+    const flagInputs = Object.entries(FLAG_LABELS)
+      .map(
+        ([value, label]) =>
+          `<label class="check"><input type="checkbox" data-add-flag="${value}"${
+            adding.flags.includes(value) ? " checked" : ""
+          }>${label}</label>`
+      )
+      .join("");
+    const categoryInputs = this._categories
+      .map(
+        (category) =>
+          `<label class="check"><input type="checkbox" data-add-category="${escapeHtml(
+            category.id
+          )}"${
+            adding.categories.includes(category.id) ? " checked" : ""
+          }>${escapeHtml(category.name)}</label>`
+      )
+      .join("");
+
+    const pasteBody = `
+      <div class="field"><span>카드</span><select id="add-card">${cardOptions}</select></div>
+      <div class="field column"><span>알림 원문</span><textarea id="add-message" rows="4" placeholder="신한카드(0330)승인 김*욱 8,700원(일시불) 12/03 16:28 서울아동병원 누적585,154원">${escapeHtml(
+        adding.message
+      )}</textarea></div>
+      <div class="field"><span>알림 시각</span><input type="datetime-local" id="add-posted" value="${escapeHtml(
+        adding.posted_at
+      )}"></div>
+      <div class="actions"><button type="button" id="add-preview-btn">파싱 미리보기</button></div>
+      <div class="preview" id="add-preview">${this._renderPreviewHtml()}</div>
+    `;
+
+    const manualBody = `
+      <div class="field"><span>카드</span><select id="add-card">${cardOptions}</select></div>
+      <div class="field"><span>가맹점</span><input type="text" id="add-merchant" value="${escapeHtml(
+        adding.merchant
+      )}" placeholder="가맹점 이름"></div>
+      <div class="field"><span>금액</span><input type="number" inputmode="numeric" id="add-amount" value="${escapeHtml(
+        adding.amount
+      )}" placeholder="금액"></div>
+      <div class="field"><span>일시</span><input type="datetime-local" id="add-at" value="${escapeHtml(
+        adding.at
+      )}"></div>
+      <div class="field"><span>채널</span><select id="add-channel">${channelOptions}</select></div>
+      <div class="field"><span>태그</span><div class="checks">${flagInputs}</div></div>
+      <div class="field"><span>카테고리</span><div class="checks">${
+        categoryInputs || '<span class="muted">카테고리가 없습니다.</span>'
+      }</div></div>
+      <p class="hint">카테고리를 비우면 가맹점 이름으로 자동 분류합니다. 추가한 가맹점은 이후 알림에서도 같은 카테고리로 분류됩니다.</p>
+    `;
+
+    return `
+      <div class="overlay" id="add-overlay">
+        <div class="sheet" role="dialog" aria-modal="true" aria-label="누락 거래 추가">
+          <div class="sheet-head">
+            <div>
+              <h2>누락 거래 추가</h2>
+              <div class="sheet-sub">알림을 못 받았거나 인식되지 않은 결제를 원장에 넣습니다.</div>
+            </div>
+            <button class="icon" id="add-close" aria-label="닫기">×</button>
+          </div>
+          <div class="segmented">${modeButtons}</div>
+          ${adding.mode === "paste" ? pasteBody : manualBody}
+          <div class="status" id="add-status">${escapeHtml(adding.status)}</div>
+          <div class="sheet-actions">
+            <button class="primary grow" id="add-save"${
+              adding.busy ? " disabled" : ""
+            }>저장</button>
+            <button id="add-close-bottom">취소</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  _attachAddEvents() {
+    const root = this.shadowRoot;
+    const overlay = root.getElementById("add-overlay");
+    if (!overlay) return;
+    overlay.addEventListener("click", (event) => {
+      if (event.target === overlay) this._closeAdd();
+    });
+    root.querySelectorAll("[data-add-mode]").forEach((button) => {
+      button.addEventListener("click", () => {
+        if (!this._adding) return;
+        this._syncAddingFromDom();
+        this._adding.mode = button.dataset.addMode;
+        this._adding.status = "";
+        this._render();
+      });
+    });
+
+    const bind = (id, field, event = "input") => {
+      const element = root.getElementById(id);
+      if (!element) return;
+      element.addEventListener(event, (change) => {
+        if (!this._adding) return;
+        this._adding[field] = change.target.value;
+      });
+    };
+    // Editing the text invalidates the preview, so it is cleared at once.
+    const messageInput = root.getElementById("add-message");
+    if (messageInput) {
+      messageInput.addEventListener("input", (change) => {
+        if (!this._adding) return;
+        this._adding.message = change.target.value;
+        this._adding.preview = null;
+        this._adding.previewStatus = "";
+        this._renderAddPreview();
+      });
+    }
+    bind("add-posted", "posted_at");
+    bind("add-merchant", "merchant");
+    bind("add-amount", "amount");
+    bind("add-at", "at");
+    bind("add-card", "card", "change");
+    bind("add-channel", "channel", "change");
+
+    root.querySelectorAll("[data-add-flag]").forEach((element) => {
+      element.addEventListener("change", () => this._syncAddingFromDom());
+    });
+    root.querySelectorAll("[data-add-category]").forEach((element) => {
+      element.addEventListener("change", () => this._syncAddingFromDom());
+    });
+
+    const preview = root.getElementById("add-preview-btn");
+    if (preview) {
+      preview.addEventListener("click", () => this._previewMessage());
+    }
+    const save = root.getElementById("add-save");
+    if (save) {
+      save.addEventListener("click", () => {
+        if (!this._adding) return;
+        if (this._adding.mode === "paste") this._savePastedMessage();
+        else this._saveManualEntry();
+      });
+    }
+    for (const id of ["add-close", "add-close-bottom"]) {
+      const close = root.getElementById(id);
+      if (close) close.addEventListener("click", () => this._closeAdd());
+    }
+  }
+
+  _syncAddingFromDom() {
+    if (!this._adding) return;
+    const root = this.shadowRoot;
+    const value = (id) => {
+      const element = root.getElementById(id);
+      return element ? element.value : undefined;
+    };
+    for (const [id, field] of [
+      ["add-card", "card"],
+      ["add-message", "message"],
+      ["add-posted", "posted_at"],
+      ["add-merchant", "merchant"],
+      ["add-amount", "amount"],
+      ["add-at", "at"],
+      ["add-channel", "channel"],
+    ]) {
+      const next = value(id);
+      if (next !== undefined) this._adding[field] = next;
+    }
+    this._adding.flags = Array.from(
+      root.querySelectorAll("[data-add-flag]:checked")
+    ).map((element) => element.dataset.addFlag);
+    this._adding.categories = Array.from(
+      root.querySelectorAll("[data-add-category]:checked")
+    ).map((element) => element.dataset.addCategory);
+  }
+
+  _renderPreviewHtml() {
+    const adding = this._adding;
+    if (!adding) return "";
+    if (adding.previewStatus) {
+      return `<div class="preview-note">${escapeHtml(
+        adding.previewStatus
+      )}</div>`;
+    }
+    const preview = adding.preview;
+    if (!preview) return "";
+    const parsed = preview.parsed || {};
+    if (!preview.ok) {
+      const reason =
+        parsed.error === "no_match"
+          ? "카드 문자 형식을 읽지 못했습니다. 직접 입력 모드로 옮기거나 규칙 탭에서 정규식을 고쳐 보세요."
+          : `인식 실패 (${parsed.error || "원인 미상"})`;
+      return `<div class="preview-note error">${escapeHtml(reason)}</div>`;
+    }
+    const quote = preview.quote || null;
+    const categories =
+      (parsed.categories || [])
+        .map((category) => this._categoryName(category))
+        .join(", ") || "미분류";
+    let benefit = "예상 혜택 없음";
+    if (quote) {
+      benefit = quote.eligible
+        ? `예상 혜택 ${this._won(quote.discount)}${
+            quote.area_name ? ` · ${escapeHtml(quote.area_name)}` : ""
+          }${quote.plan_day ? " · 플랜데이 2배" : ""}`
+        : escapeHtml(quote.reason || "예상 혜택 없음");
+    }
+    return `<div class="preview-card">
+      <div><strong>${escapeHtml(parsed.merchant || "-")}</strong><span>${this._won(
+        parsed.amount
+      )}</span></div>
+      <small>${escapeHtml(formatTime(parsed.occurred_at))} · ${escapeHtml(
+        categories
+      )}</small>
+      <small>${benefit}</small>
+    </div>`;
+  }
+
+  _renderAddPreview() {
+    const element = this.shadowRoot.getElementById("add-preview");
+    if (element) element.innerHTML = this._renderPreviewHtml();
+  }
+
+  _renderAddStatus() {
+    if (!this._adding) return;
+    const element = this.shadowRoot.getElementById("add-status");
+    if (element) element.textContent = this._adding.status;
+    const save = this.shadowRoot.getElementById("add-save");
+    if (save) save.disabled = Boolean(this._adding.busy);
+  }
+
+  async _previewMessage() {
+    this._syncAddingFromDom();
+    const adding = this._adding;
+    if (!adding) return;
+    const message = String(adding.message || "").trim();
+    if (!message) {
+      adding.previewStatus = "알림 원문을 붙여넣으세요.";
+      this._renderAddPreview();
+      return;
+    }
+    adding.previewStatus = "파싱 중...";
+    this._renderAddPreview();
+    try {
+      const data = await this._ws({
+        type: "card_benefit/preview_message",
+        card: adding.card,
+        message,
+        ...(adding.posted_at
+          ? { posted_at: fromLocalInput(adding.posted_at) }
+          : {}),
+      });
+      adding.preview = data;
+      adding.previewStatus = "";
+    } catch (err) {
+      adding.preview = null;
+      adding.previewStatus = `미리보기 실패: ${err.message || err}`;
+    }
+    this._renderAddPreview();
+  }
+
+  async _savePastedMessage() {
+    this._syncAddingFromDom();
+    const adding = this._adding;
+    if (!adding) return;
+    const message = String(adding.message || "").trim();
+    if (!message) {
+      adding.status = "알림 원문을 붙여넣으세요.";
+      this._renderAddStatus();
+      return;
+    }
+    adding.busy = true;
+    adding.status = "저장 중...";
+    this._renderAddStatus();
+    try {
+      const data = await this._ws({
+        type: "card_benefit/parse_message",
+        card: adding.card,
+        message,
+        ...(adding.posted_at
+          ? { posted_at: fromLocalInput(adding.posted_at) }
+          : {}),
+        save: true,
+      });
+      if (!data.saved) {
+        adding.busy = false;
+        adding.status =
+          data.error === "no_match"
+            ? "이 원문을 읽지 못해 저장하지 않았습니다. 직접 입력 모드로 추가하거나 규칙을 확인하세요."
+            : `저장하지 못했습니다: ${data.error || "인식 실패"}`;
+        this._renderAddStatus();
+        return;
+      }
+      const name = this._cardName(adding.card);
+      this._adding = null;
+      await this._reloadAfterChange(
+        `${name}에 ${data.merchant || "거래"} ${this._won(data.amount)}을 추가했습니다.`
+      );
+    } catch (err) {
+      adding.busy = false;
+      adding.status = `저장 실패: ${err.message || err}`;
+      this._renderAddStatus();
+    }
+  }
+
+  async _saveManualEntry() {
+    this._syncAddingFromDom();
+    const adding = this._adding;
+    if (!adding) return;
+    const merchant = String(adding.merchant || "").trim();
+    const amount = Number(String(adding.amount || "").replace(/,/g, ""));
+    if (!merchant) {
+      adding.status = "가맹점을 입력하세요.";
+      this._renderAddStatus();
+      return;
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      adding.status = "금액을 0보다 크게 입력하세요.";
+      this._renderAddStatus();
+      return;
+    }
+    adding.busy = true;
+    adding.status = "저장 중...";
+    this._renderAddStatus();
+    try {
+      await this._ws({
+        type: "card_benefit/add_transaction",
+        card: adding.card,
+        merchant,
+        amount,
+        ...(adding.at ? { at: fromLocalInput(adding.at) } : {}),
+        channel: adding.channel || "offline",
+        tags: adding.flags || [],
+        categories: adding.categories || [],
+      });
+      const name = this._cardName(adding.card);
+      this._adding = null;
+      await this._reloadAfterChange(
+        `${name}에 ${merchant} ${this._won(amount)}을 추가했습니다.`
+      );
+    } catch (err) {
+      adding.busy = false;
+      adding.status = `저장 실패: ${err.message || err}`;
+      this._renderAddStatus();
+    }
+  }
+
+  async _deleteTransaction() {
+    const tx = this._selected;
+    if (!tx) return;
+    try {
+      await this._ws({
+        type: "card_benefit/remove_transaction",
+        card: tx.card_slug || this._card,
+        transaction_id: tx.id,
+      });
+      const name = tx.merchant;
+      this._selected = null;
+      this._confirmDelete = false;
+      await this._reloadAfterChange(`${name} 거래를 삭제했습니다.`);
+    } catch (err) {
+      this._status = `삭제 실패: ${err.message || err}`;
+      this._render();
+    }
+  }
+
+  async _reloadAfterChange(status) {
+    this._status = status;
+    await this._loadTransactions();
+    await this._refreshOverviewQuiet();
+    this._render();
+  }
+
+  async _loadLogs() {
+    if (!this._card) return;
+    this._logsStatus = "로그를 불러오는 중...";
+    this._renderDiagnosticsBody();
+    try {
+      const data = await this._ws({
+        type: "card_benefit/unparsed_logs",
+        card: this._card,
+      });
+      this._logs = data.logs || [];
+      this._logsStatus = this._logs.length
+        ? ""
+        : "최근에 인식하지 못한 알림이 없습니다.";
+    } catch (err) {
+      this._logs = null;
+      this._logsStatus = `로그 불러오기 실패: ${err.message || err}`;
+    }
+    this._renderDiagnosticsBody();
+  }
+
+  async _clearLogs() {
+    try {
+      await this._ws({
+        type: "card_benefit/clear_unparsed_logs",
+        card: this._card,
+      });
+      this._logs = [];
+      this._testResults = {};
+      this._logsStatus = "로그를 비웠습니다.";
+    } catch (err) {
+      this._logsStatus = `비우기 실패: ${err.message || err}`;
+    }
+    this._renderDiagnosticsBody();
+  }
+
+  _renderLogList() {
+    if (this._logsStatus) {
+      return `<div class="preview-note">${escapeHtml(this._logsStatus)}</div>`;
+    }
+    if (!this._logs) return "";
+    if (!this._logs.length) {
+      return `<div class="empty small">최근에 인식하지 못한 알림이 없습니다.</div>`;
+    }
+    return this._logs
+      .map((log) => {
+        const when = formatTime(log.posted_at || log.recorded_at);
+        const reason = log.reason === "parse_error" ? "파싱 오류" : "인식 실패";
+        const cardName =
+          log.card_name || (log.card ? this._cardName(log.card) : "카드 미확인");
+        const test = this._testResults[log.id];
+        return `<div class="log-row">
+          <div class="log-head"><span class="badge">${reason}</span><strong>${escapeHtml(
+            cardName
+          )}</strong><small>${escapeHtml(when)}</small></div>
+          <div class="log-raw">${escapeHtml(log.raw)}</div>
+          <div class="log-actions">
+            <button data-log-add="${escapeHtml(log.id)}">원문으로 추가</button>
+            <button data-log-test="${escapeHtml(log.id)}">템플릿 테스트</button>
+          </div>
+          ${
+            test
+              ? `<div class="preview-note${test.error ? " error" : ""}">${escapeHtml(
+                  test.text
+                )}</div>`
+              : ""
+          }
+        </div>`;
+      })
+      .join("");
+  }
+
+  _renderDiagnosticsBody() {
+    const list = this.shadowRoot.getElementById("diag-list");
+    if (list) list.innerHTML = this._renderLogList();
+    const count = this.shadowRoot.getElementById("diag-count");
+    if (count) count.textContent = this._logs ? `${this._logs.length}건` : "";
+  }
+
+  _addFromLog(id) {
+    const log = (this._logs || []).find((item) => item.id === id);
+    if (!log) return;
+    this._openAdd("paste", {
+      card: log.card || this._card,
+      message: log.raw,
+      posted_at: log.posted_at,
+    });
+  }
+
+  async _testLogTemplate(id) {
+    const log = (this._logs || []).find((item) => item.id === id);
+    if (!log) return;
+    this._testResults[id] = { text: "템플릿을 시험하는 중..." };
+    this._renderDiagnosticsBody();
+    try {
+      const response = await this._hass.callService(
+        "card_benefit",
+        "test_template",
+        { card: log.card || this._card, message: log.raw },
+        undefined,
+        false
+      );
+      const parsed = (response && response.parsed) || {};
+      if (parsed.matched) {
+        this._testResults[id] = {
+          text: `정규식 일치 · ${parsed.merchant || "가맹점 없음"} ${this._won(
+            parsed.amount
+          )}${parsed.error ? ` (${parsed.error})` : ""}`,
+        };
+      } else {
+        this._testResults[id] = {
+          text: `일치하지 않음 (${parsed.error || "no_match"})`,
+          error: true,
+        };
+      }
+    } catch (err) {
+      this._testResults[id] = {
+        text: `테스트 실패: ${err.message || err}`,
+        error: true,
+      };
+    }
+    this._renderDiagnosticsBody();
+  }
+
+  _quoteResultHtml() {
+    if (this._quoteStatus) {
+      return `<div class="preview-note">${escapeHtml(this._quoteStatus)}</div>`;
+    }
+    const quote = this._quoteResult;
+    if (!quote) return "";
+    if (!quote.eligible) {
+      return `<div class="quote-line"><strong>${this._won(
+        quote.discount
+      )}</strong><span>${escapeHtml(
+        quote.reason || "예상 혜택 없음"
+      )}</span></div>`;
+    }
+    const parts = [];
+    if (quote.area_name) {
+      parts.push(
+        `${escapeHtml(quote.area_name)} ${this._percent(
+          Number(quote.rate || 0) * 100
+        )}`
+      );
+    }
+    if (Number(quote.spendable || 0) > 0) {
+      parts.push(`이 영역 남은 금액 ${this._won(quote.spendable)}`);
+    }
+    if (quote.count_remaining !== null && quote.count_remaining !== undefined) {
+      parts.push(`남은 횟수 ${quote.count_remaining}회`);
+    }
+    parts.push(`서비스 남은 한도 ${this._won(quote.remaining)}`);
+    if (quote.plan_day) parts.push("플랜데이 2배 적용");
+    return `<div class="quote-line"><strong>${this._won(
+      quote.discount
+    )}</strong><span>${parts.join(" · ")}</span></div>`;
+  }
+
+  _renderQuoteResult() {
+    const element = this.shadowRoot.getElementById("quote-result");
+    if (element) element.innerHTML = this._quoteResultHtml();
+  }
+
+  async _quote() {
+    const root = this.shadowRoot;
+    const merchant = String(
+      root.getElementById("quote-merchant")?.value || ""
+    ).trim();
+    const amount = Number(root.getElementById("quote-amount")?.value || 0);
+    const channel = root.getElementById("quote-channel")?.value || "offline";
+    if (!this._card) return;
+    if (!merchant) {
+      this._quoteStatus = "가맹점을 입력하세요.";
+      this._quoteResult = null;
+      this._renderQuoteResult();
+      return;
+    }
+    if (!Number.isFinite(amount) || amount <= 0) {
+      this._quoteStatus = "금액을 입력하세요.";
+      this._quoteResult = null;
+      this._renderQuoteResult();
+      return;
+    }
+    this._quoteStatus = "계산 중...";
+    this._renderQuoteResult();
+    try {
+      this._quoteResult = await this._ws({
+        type: "card_benefit/quote",
+        card: this._card,
+        merchant,
+        amount,
+        channel,
+        at: new Date().toISOString(),
+      });
+      this._quoteStatus = "";
+    } catch (err) {
+      this._quoteResult = null;
+      this._quoteStatus = `조회 실패: ${err.message || err}`;
+    }
+    this._renderQuoteResult();
+  }
+
+  async _goTransactions({ uncategorized = false, logs = false } = {}) {
+    this._tab = "transactions";
+    this._status = "";
+    this._selected = null;
+    this._adding = null;
+    this._search = "";
+    this._onlyUncategorized = uncategorized;
+    this._onlyZero = false;
+    const key = String(this._currentOverview()?.period_key || "");
+    this._month = /^\d{4}-\d{2}$/.test(key)
+      ? key
+      : this._currentMonth || "";
+    if (logs) {
+      this._logsOpen = true;
+      this._logs = null;
+      this._logsStatus = "";
+    }
+    await this._loadTransactions();
+    if (logs) await this._loadLogs();
   }
 
   _cardOptions() {

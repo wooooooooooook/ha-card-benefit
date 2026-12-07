@@ -88,8 +88,12 @@ class Runtime(CardLookup):
         self.profiles = profiles
         self.states = states
         self.unparsed = {}
+        self.no_match = 0
         self.last_errors = {}
         self.store = Store(ledgers)
+
+    def unparsed_logs(self):
+        return []
 
     def group_members(self, profile):
         from custom_components.card_benefit import ui_data
@@ -200,13 +204,17 @@ def test_transactions_websocket_lists_group_rows_with_card_and_benefit():
     connection = Connection()
 
     asyncio.run(
-        _ws_transactions(hass, connection, {"id": 3, "card": "family_b"})
+        _ws_transactions(
+            hass, connection, {"id": 3, "card": "family_b", "month": "2026-12"}
+        )
     )
 
     payload = connection.results[0][1]
     assert payload["shared"] is True
+    assert payload["month"] == "2026-12"
+    assert payload["months"] == ["2026-12", "2026-11"]
     rows = payload["transactions"]
-    assert len(rows) == 3
+    assert len(rows) == 2
     assert {row["card_name"] for row in rows} == {"본인 카드", "가족 카드"}
 
     by_merchant = {row["merchant"]: row for row in rows}

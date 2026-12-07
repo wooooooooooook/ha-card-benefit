@@ -114,6 +114,91 @@ adjust_spend:
       selector:
         text:
 
+add_transaction:
+  name: 누락 거래 추가
+  description: >-
+    알림을 받지 못했거나 파싱되지 않은 결제를 직접 원장에 추가합니다. 추가하면
+    즉시 혜택을 다시 계산하고, 카테고리를 지정하면 그 가맹점은 이후 알림에서도
+    같은 카테고리로 분류됩니다.
+  fields:
+    card:
+      name: 카드
+      description: 카드 subentry의 slug.
+      required: true
+      selector:
+        text:
+    merchant:
+      name: 가맹점
+      description: 가맹점 이름.
+      required: true
+      selector:
+        text:
+    amount:
+      name: 금액
+      description: 결제 금액.
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 5000000
+          step: 100
+          mode: box
+          unit_of_measurement: 원
+    at:
+      name: 결제 시각
+      description: 결제 일시. 비우면 현재.
+      required: false
+      selector:
+        datetime:
+    channel:
+      name: 채널
+      description: 오프라인/앱/스마트오더/인앱/자동납부.
+      required: false
+      default: offline
+      selector:
+        select:
+          options:
+            - offline
+            - app
+            - smart_order
+            - inapp
+            - auto_pay
+    tags:
+      name: 태그
+      description: 무이자할부·포인트 사용·프로모션 여부.
+      required: false
+      selector:
+        text:
+    categories:
+      name: 카테고리
+      description: 카테고리 ID 목록. 비우면 가맹점 이름으로 자동 분류.
+      required: false
+      selector:
+        text:
+    kind:
+      name: 거래 종류
+      description: 일시불·할부·체크·해외 등.
+      required: false
+      selector:
+        text:
+    installment_months:
+      name: 할부 개월
+      description: 할부 거래의 개월 수.
+      required: false
+      selector:
+        number:
+          min: 0
+          max: 36
+          step: 1
+          mode: box
+    memo:
+      name: 메모
+      description: 원문 대신 남길 메모.
+      required: false
+      selector:
+        text:
+          multiline: true
+
 quote:
   name: 결제 예상 조회
   description: >-
