@@ -16,6 +16,7 @@ from datetime import date, datetime, time, tzinfo
 from typing import Any
 
 from . import categories, exchange, periods
+from .const import TAG_NO_BENEFIT
 from .models import Area, CardProfile, Service, Transaction, Tier
 
 CANCEL_WINDOW_DAYS = 7
@@ -565,6 +566,21 @@ def evaluate(
             skipped.append({"id": transaction.id, "reason": reason})
             continue
 
+        # The owner marked the purchase as earning nothing (a shopping mall
+        # outside the table, a rental counter inside a mart, a delivery order
+        # paid on the spot). It still counts toward the previous-month spend,
+        # but it earns no discount, uses no daily/monthly count and must not
+        # spend the day's one doubled Plan Day chance.
+        if TAG_NO_BENEFIT in transaction.tags:
+            skipped.append(
+                {
+                    "id": transaction.id,
+                    "merchant": transaction.merchant,
+                    "reason": "혜택 제외 (직접 지정)",
+                }
+            )
+            continue
+
         # The whole evaluation works on the won amount: a foreign charge is
         # only ever known in its own currency until it is converted.
         spend = transaction.won_amount or 0.0
@@ -862,6 +878,13 @@ def quote(
         result["exchange_rate"] = conversion.rate
         result["fx_markup_pct"] = conversion.markup_pct
         result["exchange_rate_source"] = conversion.source
+
+    if TAG_NO_BENEFIT in candidate.tags:
+        # The owner can ask what a purchase would earn when it is excluded;
+        # the answer is nothing, and it would use no count either.
+        result["no_benefit"] = True
+        result["reason"] = "혜택 제외 (직접 지정)"
+        return result
 
     if matched is None:
         result["reason"] = "영역 미매칭 또는 할인 제외"

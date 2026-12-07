@@ -10,6 +10,7 @@ const FLAG_LABELS = {
   interest_free: "무이자할부",
   point_use: "포인트 사용",
   promo: "타 프로모션",
+  no_benefit: "혜택 제외",
 };
 
 const TAG_LABELS = {
@@ -681,6 +682,8 @@ class CardBenefitPanel extends HTMLElement {
         .quote-card form { display: flex; flex-wrap: wrap; gap: 8px; padding: 14px 16px 0; }
         .quote-card form input, .quote-card form select { flex: 1 1 140px; min-width: 0; font: inherit; color: var(--primary-text-color); background: var(--card-background-color); border: 1px solid var(--divider-color); border-radius: 8px; padding: 8px 10px; }
         .quote-card form button { flex: 0 0 auto; padding: 8px 14px; border-radius: 8px; border: 1px solid var(--primary-color); background: var(--primary-color); color: var(--text-primary-color); cursor: pointer; }
+        .quote-card form .check { display: inline-flex; align-items: center; gap: 6px; padding: 8px 2px; font-size: 13px; flex: 0 0 auto; white-space: nowrap; }
+        .quote-card form .check input { flex: none; width: auto; min-width: 0; padding: 0; margin: 0; }
         .quote-result { padding: 12px 16px 16px; }
         .quote-line { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; }
         .quote-line strong { font-size: 20px; font-weight: 600; color: var(--primary-color); }
@@ -746,6 +749,7 @@ class CardBenefitPanel extends HTMLElement {
                     <input id="quote-amount" type="number" inputmode="decimal" step="any" placeholder="금액" aria-label="금액">
                     <input id="quote-currency" type="text" maxlength="3" placeholder="KRW" aria-label="통화 (해외면 USD)">
                     <select id="quote-channel" aria-label="채널">${quoteChannels}</select>
+                    <label class="check"><input type="checkbox" id="quote-no-benefit">혜택 제외</label>
                     <button type="submit">조회</button>
                   </form>
                   <div class="quote-result" id="quote-result">${this._quoteResultHtml()}</div>
@@ -909,7 +913,11 @@ class CardBenefitPanel extends HTMLElement {
                 }</td>`
               : ""
           }
-          <td>${escapeHtml(tx.merchant)}</td>
+          <td>${escapeHtml(tx.merchant)}${
+            (tx.tags || []).includes("no_benefit")
+              ? ' <span class="tag-badge">혜택 제외</span>'
+              : ""
+          }</td>
           <td class="amount">${this._amount(tx)}</td>
           <td class="amount">${this._won(tx.benefit_base)}</td>
           <td class="amount benefit">${this._won(tx.benefit)}</td>
@@ -1033,6 +1041,13 @@ class CardBenefitPanel extends HTMLElement {
         tbody tr:hover { background: var(--secondary-background-color); }
         tbody tr.selected { background: var(--secondary-background-color); }
         tbody tr.warn td:first-child { box-shadow: inset 3px 0 0 var(--warning-color, #ffa600); }
+        .tag-badge {
+          display: inline-block; margin-left: 4px; padding: 1px 6px;
+          border-radius: 10px; font-size: 11px; line-height: 1.5;
+          color: var(--secondary-text-color);
+          background: var(--secondary-background-color);
+          white-space: nowrap;
+        }
         tr.empty-row td { color: var(--secondary-text-color); cursor: default; }
         .amount { text-align: right; white-space: nowrap; }
         .benefit { color: var(--success-color, #43a047); font-weight: 500; }
@@ -2091,6 +2106,7 @@ class CardBenefitPanel extends HTMLElement {
         amount,
         channel: channel || undefined,
         currency: currency || undefined,
+        no_benefit: Boolean(root.getElementById("quote-no-benefit")?.checked),
         at: new Date().toISOString(),
       });
       this._quoteStatus = "";

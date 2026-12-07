@@ -779,3 +779,86 @@ async def test_the_cards_markup_is_kept_from_the_panel_settings():
         await runtime.async_set_rules(
             slug, {}, {**settings, "fx_markup_pct": 80}
         )
+
+
+@pytest.mark.asyncio
+async def test_marking_a_purchase_no_benefit_drops_only_its_discount():
+    """A 혜택 제외 purchase keeps its spend but frees the area's count."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    slug = "shinhan_0330"
+
+    excluded = await runtime.async_add_manual_transaction(
+        slug, amount=30_000, merchant="이마트", occurred_at=moment(2, 12)
+    )
+    assert runtime.state(slug).month_benefit == 3_000
+
+    await runtime.async_update_transaction(slug, excluded.id, tags=["no_benefit"])
+
+    stored = next(item for item in runtime.ledger(slug) if item.id == excluded.id)
+    assert stored.tags == {"no_benefit"}
+    assert runtime.state(slug).month_benefit == 0
+    assert runtime.state(slug).previous_month_spend == 400_000
+
+    # The excluded purchase used no daily count, so a second purchase that day
+    # still earns the area's benefit.
+    await runtime.async_add_manual_transaction(
+        slug, amount=30_000, merchant="이마트", occurred_at=moment(2, 13)
+    )
+    assert runtime.state(slug).month_benefit == 3_000
+
+    # Turning the flag back on makes it earn again (the area's one daily use
+    # then goes to the earlier purchase).
+    await runtime.async_update_transaction(slug, excluded.id, tags=[])
+    state = runtime.state(slug)
+    assert excluded.id in {item["transaction_id"] for item in state.discounts}
+    assert state.month_benefit == 3_000
+
+
+@pytest.mark.asyncio
+async def test_adding_a_purchase_with_no_benefit_tag_keeps_it_off_the_benefit():
+    """The add sheet's 혜택 제외 checkbox lands as a tag and is honoured."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    slug = "shinhan_0330"
+
+    connection = Connection()
+    await _ws_add_transaction(
+        hass,
+        connection,
+        {
+            "id": 41,
+            "card": slug,
+            "merchant": "이마트",
+            "amount": 30_000,
+            "categories": ["mart"],
+            "tags": ["no_benefit"],
+        },
+    )
+
+    added = connection.results[0][1]["transaction"]
+    assert "no_benefit" in added["tags"]
+    assert runtime.state(slug).month_benefit == 0
+
+
+@pytest.mark.asyncio
+async def test_a_quote_can_exclude_the_purchase_from_the_benefit():
+    """The quote form can ask what a 혜택 제외 purchase would earn."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    slug = "shinhan_0330"
+
+    connection = Connection()
+    await _ws_quote(
+        hass,
+        connection,
+        {
+            "id": 42,
+            "card": slug,
+            "merchant": "이마트",
+            "amount": 30_000,
+            "no_benefit": True,
+        },
+    )
+
+    result = connection.results[0][1]
+    assert result["eligible"] is False
+    assert result["no_benefit"] is True
+    assert "혜택 제외" in result["reason"]
