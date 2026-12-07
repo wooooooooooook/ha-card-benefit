@@ -15,6 +15,7 @@ from homeassistant.exceptions import HomeAssistantError
 from custom_components.card_benefit import (
     CardBenefitRuntime,
     _ws_add_transaction,
+    _ws_cards,
     _ws_clear_unparsed_logs,
     _ws_parse_message,
     _ws_preview_message,
@@ -24,6 +25,7 @@ from custom_components.card_benefit import (
     _ws_unparsed_logs,
     _ws_update_transaction,
     builder,
+    categories,
     exchange,
 )
 from custom_components.card_benefit.const import DOMAIN
@@ -894,3 +896,50 @@ def test_the_quote_call_carries_every_choice_the_service_has():
 
     assert service["no_benefit"] is True
     assert panel["no_benefit"] is True
+
+
+@pytest.mark.asyncio
+async def test_cards_websocket_lists_categories_in_korean_order():
+    """The panel's category choices arrive in 가나다 order and include 기타."""
+    hass, _runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    connection = Connection()
+
+    await _ws_cards(hass, connection, {"id": 9})
+
+    rows = connection.results[0][1]["categories"]
+    names = [row["name"] for row in rows]
+    ids = {row["id"]: row["name"] for row in rows}
+    assert ids["other"] == "기타"
+    assert names == sorted(names, key=categories.sort_key)
+    assert names.index("기타") < names.index("대중교통")
+    assert names.index("대중교통") < names.index("카페")
+
+
+@pytest.mark.asyncio
+async def test_other_category_is_not_uncategorized_and_earns_no_discount():
+    """기타 counts as classified, earns 0원 and still adds to 전월 실적."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    slug = "shinhan_0330"
+
+    transaction = await runtime.async_add_manual_transaction(
+        slug,
+        amount=120_000,
+        merchant="삼성생명 보험료",
+        occurred_at=moment(10, 10, month=11),
+        category_ids=["other"],
+    )
+
+    assert transaction.categories == ("other",)
+    # No benefit area listens to 기타, so the row earns no discount...
+    assert runtime.state(slug).month_benefit == 0
+    # ...but the payment still builds the previous month's 실적.
+    assert runtime.state(slug).previous_month_spend == 120_000
+
+    connection = Connection()
+    await _ws_transactions(
+        hass, connection, {"id": 10, "card": slug, "month": "2026-11"}
+    )
+    payload = connection.results[0][1]
+    assert payload["transactions"][0]["categories"] == ["other"]
+    assert payload["stats"]["uncategorized"] == 0
+    assert payload["stats"]["zero_benefit"] == 1

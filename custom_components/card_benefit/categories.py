@@ -14,6 +14,12 @@ from collections.abc import Iterable, Mapping
 # merchant name: a foreign approval is classified by the charge itself.
 OVERSEAS = "overseas"
 
+# The catch-all a payment is put in when none of the benefit areas describes it
+# (insurance, tax, fines). It ships without keywords so no merchant is pulled
+# into it by accident: the owner picks it in the panel or maps a merchant to it
+# through a category override.
+OTHER = "other"
+
 DEFAULT_KEYWORDS: dict[str, tuple[str, ...]] = {
     # The Time Plan table names the cafes it covers, so a generic "카페" would
     # claim a discount at a store the card does not pay for.
@@ -177,6 +183,9 @@ DEFAULT_KEYWORDS: dict[str, tuple[str, ...]] = {
         "하이패스",
         "교통",
     ),
+    # Deliberately empty: a classification the owner makes by hand, never a
+    # guess from the merchant name.
+    OTHER: (),
 }
 
 # A phrase that keeps a merchant out of a category even though it carries one
@@ -235,6 +244,7 @@ CATEGORY_NAMES: dict[str, str] = {
     "fitness": "피트니스",
     "movie": "영화",
     "transit": "대중교통",
+    OTHER: "기타",
 }
 
 
@@ -374,3 +384,25 @@ def resolve(
 def display_name(category: str) -> str:
     """Return the Korean display name of a category."""
     return CATEGORY_NAMES.get(category, category)
+
+
+def sort_key(label: str) -> tuple[str, str]:
+    """Return a Korean dictionary order key for a category label.
+
+    Hangul syllables already sort in 가나다 order by code point, so the label
+    itself is the order. Punctuation and spaces (``병원·약국``) are set aside
+    first, the way ``localeCompare("ko")`` compares the words before it looks
+    at their separators.
+    """
+    text = str(label)
+    letters = "".join(char for char in text if char.isalnum())
+    return (letters or text, text)
+
+
+def sorted_names(labels: Mapping[str, str]) -> list[tuple[str, str]]:
+    """Return ``(id, label)`` pairs in Korean 가나다 order of the label.
+
+    The panel shows this order in every category list, so the order is decided
+    once here instead of drifting between screens.
+    """
+    return sorted(labels.items(), key=lambda item: sort_key(item[1]))

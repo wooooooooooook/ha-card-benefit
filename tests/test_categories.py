@@ -73,3 +73,30 @@ def test_toss_shopping_is_not_online_shopping():
     assert categories.resolve("토스쇼핑") == ()
     # The stores the table pays for keep their category.
     assert categories.resolve("쿠팡") == ("online_shopping",)
+
+
+def test_other_category_ships_without_keywords():
+    """기타 is a hand-made classification, never a guess from the name."""
+    assert categories.OTHER == "other"
+    assert categories.DEFAULT_KEYWORDS["other"] == ()
+    assert categories.display_name("other") == "기타"
+    # Insurance and tax bills stay unclassified until the owner says otherwise.
+    assert categories.resolve("삼성생명") == ()
+    assert categories.resolve("국세청") == ()
+    # A merchant the owner mapped to 기타 resolves to it alone.
+    assert categories.resolve("삼성생명", {"other": ["삼성생명"]}) == ("other",)
+
+
+def test_category_labels_sort_in_korean_order():
+    """Every category list follows 가나다 order of the label."""
+    ordered = [
+        label for _key, label in categories.sorted_names(categories.CATEGORY_NAMES)
+    ]
+    positions = [
+        ordered.index(label)
+        for label in ("기타", "대중교통", "미용실", "병원·약국", "카페")
+    ]
+    assert positions == sorted(positions)
+    assert ordered == sorted(ordered, key=categories.sort_key)
+    # Punctuation is compared after the letters, so 병원·약국 sits with 병원.
+    assert categories.sort_key("병원·약국") < categories.sort_key("카페")
