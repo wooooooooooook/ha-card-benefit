@@ -168,7 +168,7 @@ async def test_card_subentry_and_services(hass: HomeAssistant):
     await hass.async_block_till_done()
 
     benefit = _state(hass, entry, "sensor", "month_benefit")
-    # 서울아동병원 is a hospital, so it earns the Daily Plan 생활 5% rate
+    # 서울아동병원 is a hospital, so it earns the Daily Plan 병원·약국 5% rate
     # (8,700 × 5% = 435) rather than the Time Plan cafe rate.
     assert float(benefit.state) == 435
     assert benefit.attributes["limit"] == 50_000
@@ -501,11 +501,11 @@ async def test_websocket_overview(hass: HomeAssistant, hass_ws_client):
     assert daily["manual_discount"] == 0
     assert daily["manual_used"] == 0
     assert daily["detected_used"] == 435
-    assert daily["areas"]["living"]["discount"] == 435
-    assert daily["areas"]["living"]["used_spend"] == 8_700
+    assert daily["areas"]["hospital"]["discount"] == 435
+    assert daily["areas"]["hospital"]["used_spend"] == 8_700
     assert card["last_transaction"]["merchant"] == "서울아동병원"
     assert card["last_transaction"]["benefit"] == 435
-    assert card["last_transaction"]["benefit_area_name"] == "생활"
+    assert card["last_transaction"]["benefit_area_name"] == "병원·약국"
 
     await client.send_json(
         {
@@ -518,7 +518,7 @@ async def test_websocket_overview(hass: HomeAssistant, hass_ws_client):
     transaction = listing["result"]["transactions"][0]
     assert transaction["amount"] == 8_700
     assert transaction["benefit"] == 435
-    assert transaction["benefit_area"] == "living"
+    assert transaction["benefit_area"] == "hospital"
 
     # A 1,300 won unassigned transaction can fill a 65 won benefit gap.
     await hass.services.async_call(
@@ -550,12 +550,12 @@ async def test_websocket_overview(hass: HomeAssistant, hass_ws_client):
     daily = card["services"]["daily_plan"]
     assert daily["manual_discount"] == 65
     assert daily["suggestion_difference"] == 0
-    suggestion = next(
-        item for item in daily["suggestions"] if item["area"] == "living"
-    )
-    assert suggestion["expected_discount"] == 65
-    assert suggestion["exact"] is True
-    assert "hospital" in suggestion["categories"]
+    # Several 5% areas fill the same gap, so any of them is a valid answer.
+    suggestions = [
+        item for item in daily["suggestions"] if item["expected_discount"] == 65
+    ]
+    assert suggestions
+    assert all(item["exact"] for item in suggestions)
 
 
 async def test_overview_benefit_limit_is_consumed_by_benefit(
@@ -598,9 +598,9 @@ async def test_overview_benefit_limit_is_consumed_by_benefit(
     assert daily["used_spend"] == 8_700
     assert daily["discount"] == 435
     assert daily["remaining"] == 14_565
-    living = daily["areas"]["living"]
-    assert living["discount"] == 435
-    assert living["used_spend"] == 8_700
+    hospital = daily["areas"]["hospital"]
+    assert hospital["discount"] == 435
+    assert hospital["used_spend"] == 8_700
 
 
 async def test_manual_benefit_number_reduces_the_remaining_limit(
@@ -649,7 +649,7 @@ async def test_manual_benefit_number_reduces_the_remaining_limit(
     assert daily["manual_discount"] == 1_180
     assert daily["used"] == 1_615
     assert daily["remaining"] == 13_385
-    assert daily["areas"]["living"]["spendable"] == 13_385 / 0.05
+    assert daily["areas"]["overseas"]["spendable"] == 13_385 / 0.05
 
     remaining = _state(hass, entry, "sensor", "daily_plan_remaining")
     assert float(remaining.state) == 13_385

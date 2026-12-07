@@ -11,6 +11,7 @@ messages are collected; users start from the Shinhan values and adjust them.
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 from . import categories
@@ -248,11 +249,17 @@ SERVICES: list[dict[str, Any]] = [
     {
         "id": "daily_plan",
         "name": "Daily Plan",
+        # The official table counts every area of a group separately: 마트·
+        # 온라인쇼핑·아울렛·잡화 each get their own daily/monthly count, and the
+        # same holds for 이동 and 생활. Grouping them into one area spent one
+        # count for the whole group, so a hospital visit after an overseas
+        # purchase on the same day earned nothing.
         "areas": [
+            # 쇼핑 10% — 영역별 일 1회·월 5회, 1회 5만원까지
             {
-                "id": "shopping",
-                "name": "쇼핑",
-                "categories": ["mart", "online_shopping", "outlet", "accessories"],
+                "id": "mart",
+                "name": "마트",
+                "categories": ["mart"],
                 "rate": 0.10,
                 "per_txn_cap": 50_000,
                 "daily_count": 1,
@@ -261,9 +268,43 @@ SERVICES: list[dict[str, Any]] = [
                 "priority": 10,
             },
             {
-                "id": "move",
-                "name": "이동",
-                "categories": ["fuel", "car_sharing", "parking", "taxi"],
+                "id": "online_shopping",
+                "name": "온라인쇼핑",
+                "categories": ["online_shopping"],
+                "rate": 0.10,
+                "per_txn_cap": 50_000,
+                "daily_count": 1,
+                "monthly_count": 5,
+                "channels": ["offline", "app"],
+                "priority": 10,
+            },
+            {
+                "id": "outlet",
+                "name": "아울렛",
+                "categories": ["outlet"],
+                "rate": 0.10,
+                "per_txn_cap": 50_000,
+                "daily_count": 1,
+                "monthly_count": 5,
+                "channels": ["offline", "app"],
+                "priority": 10,
+            },
+            {
+                "id": "accessories",
+                "name": "잡화",
+                "categories": ["accessories"],
+                "rate": 0.10,
+                "per_txn_cap": 50_000,
+                "daily_count": 1,
+                "monthly_count": 5,
+                "channels": ["offline", "app"],
+                "priority": 10,
+            },
+            # 이동 5% — 영역별 일 1회·월 5회, LPG 제외
+            {
+                "id": "fuel",
+                "name": "주유",
+                "categories": ["fuel"],
                 "rate": 0.05,
                 "per_txn_cap": 50_000,
                 "daily_count": 1,
@@ -273,9 +314,76 @@ SERVICES: list[dict[str, Any]] = [
                 "priority": 10,
             },
             {
-                "id": "living",
-                "name": "생활",
-                "categories": ["overseas", "hospital", "salon", "bookstore"],
+                "id": "car_sharing",
+                "name": "카쉐어링",
+                "categories": ["car_sharing"],
+                "rate": 0.05,
+                "per_txn_cap": 50_000,
+                "daily_count": 1,
+                "monthly_count": 5,
+                "channels": ["offline", "app"],
+                "priority": 10,
+            },
+            {
+                "id": "parking",
+                "name": "주차",
+                "categories": ["parking"],
+                "rate": 0.05,
+                "per_txn_cap": 50_000,
+                "daily_count": 1,
+                "monthly_count": 5,
+                "channels": ["offline", "app"],
+                "priority": 10,
+            },
+            {
+                "id": "taxi",
+                "name": "택시",
+                "categories": ["taxi"],
+                "rate": 0.05,
+                "per_txn_cap": 50_000,
+                "daily_count": 1,
+                "monthly_count": 5,
+                "channels": ["offline", "app"],
+                "priority": 10,
+            },
+            # 생활 5% — 영역별 일 1회·월 5회
+            {
+                "id": "overseas",
+                "name": "해외",
+                "categories": ["overseas"],
+                "rate": 0.05,
+                "per_txn_cap": 50_000,
+                "daily_count": 1,
+                "monthly_count": 5,
+                "channels": ["offline", "app"],
+                "priority": 10,
+            },
+            {
+                "id": "hospital",
+                "name": "병원·약국",
+                "categories": ["hospital"],
+                "rate": 0.05,
+                "per_txn_cap": 50_000,
+                "daily_count": 1,
+                "monthly_count": 5,
+                "channels": ["offline", "app"],
+                "priority": 10,
+            },
+            {
+                "id": "salon",
+                "name": "미용실",
+                "categories": ["salon"],
+                "rate": 0.05,
+                "per_txn_cap": 50_000,
+                "daily_count": 1,
+                "monthly_count": 5,
+                "channels": ["offline", "app"],
+                "priority": 10,
+            },
+            {
+                "id": "bookstore",
+                "name": "온라인서점",
+                "categories": ["bookstore"],
                 "rate": 0.05,
                 "per_txn_cap": 50_000,
                 "daily_count": 1,
@@ -289,10 +397,21 @@ SERVICES: list[dict[str, Any]] = [
         "id": "monthly_plan",
         "name": "Monthly Plan",
         "areas": [
+            # 공과금 10% — 아파트관리비·도시가스·전기요금은 횟수 제한 없이,
+            # 통신요금만 월 1회다.
             {
                 "id": "utility",
                 "name": "공과금",
-                "categories": ["utility", "telecom"],
+                "categories": ["utility"],
+                "rate": 0.10,
+                "per_txn_cap": 50_000,
+                "channels": ["auto_pay"],
+                "priority": 20,
+            },
+            {
+                "id": "telecom",
+                "name": "통신요금",
+                "categories": ["telecom"],
                 "rate": 0.10,
                 "per_txn_cap": 50_000,
                 "monthly_count": 1,
@@ -337,6 +456,90 @@ SERVICES: list[dict[str, Any]] = [
         ],
     },
 ]
+
+# Areas shipped up to v0.7.1 grouped several areas of the official table into
+# one, so one daily count covered the whole group. A card keeps its rules in its
+# own subentry, which means an existing card would keep the merged areas long
+# after the preset was corrected. The migration below replaces exactly those
+# merged groupings with the split areas of the current preset, and leaves every
+# other area of the card untouched.
+LEGACY_MERGED_AREAS: dict[tuple[str, str], frozenset[str]] = {
+    ("daily_plan", "shopping"): frozenset(
+        {"mart", "online_shopping", "outlet", "accessories"}
+    ),
+    ("daily_plan", "move"): frozenset(
+        {"fuel", "car_sharing", "parking", "taxi"}
+    ),
+    ("daily_plan", "living"): frozenset(
+        {"overseas", "hospital", "salon", "bookstore"}
+    ),
+    ("monthly_plan", "utility"): frozenset({"utility", "telecom"}),
+}
+
+
+def _preset_split(service_id: str, legacy: frozenset[str]) -> list[dict[str, Any]]:
+    """Return the preset areas that replace a merged legacy area."""
+    for service in SERVICES:
+        if service.get("id") != service_id:
+            continue
+        return [
+            copy.deepcopy(area)
+            for area in service.get("areas", ())
+            if set(map(str, area.get("categories") or ())) <= legacy
+        ]
+    return []
+
+
+def migrate_services(services: Any) -> Any:
+    """Return the stored services with the merged legacy areas split up.
+
+    A merged area is recognised by its id and by the exact category group the
+    preset used to ship, so an area the owner built or edited differently is
+    left alone.
+    """
+    if not isinstance(services, list):
+        return services
+
+    result: list[Any] = []
+    migrated = False
+    for service in services:
+        areas = service.get("areas") if isinstance(service, dict) else None
+        if not isinstance(areas, list):
+            result.append(service)
+            continue
+
+        service_id = str(service.get("id", ""))
+        new_areas: list[Any] = []
+        changed = False
+        for area in areas:
+            if isinstance(area, dict):
+                legacy = LEGACY_MERGED_AREAS.get(
+                    (service_id, str(area.get("id", "")))
+                )
+                if legacy is not None and frozenset(
+                    map(str, area.get("categories") or ())
+                ) == legacy:
+                    split = _preset_split(service_id, legacy)
+                    if split:
+                        new_areas.extend(split)
+                        changed = True
+                        migrated = True
+                        continue
+            new_areas.append(area)
+
+        result.append({**service, "areas": new_areas} if changed else service)
+
+    return result if migrated else services
+
+
+def migrate_data(data: dict[str, Any]) -> dict[str, Any]:
+    """Return card data whose stored services are migrated to split areas."""
+    services = data.get("services")
+    migrated = migrate_services(services)
+    if migrated is services:
+        return data
+    return {**data, "services": migrated}
+
 
 EXCLUSIONS: list[dict[str, Any]] = [
     {
@@ -516,6 +719,7 @@ def advanced_defaults() -> dict[str, Any]:
 
 def advanced_from_data(data: dict[str, Any]) -> dict[str, Any]:
     """Return a card's advanced rules, using presets for missing keys."""
+    data = migrate_data(data)
     defaults = advanced_defaults()
     return {
         key: data.get(key, value)
