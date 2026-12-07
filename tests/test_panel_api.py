@@ -862,3 +862,35 @@ async def test_a_quote_can_exclude_the_purchase_from_the_benefit():
     assert result["eligible"] is False
     assert result["no_benefit"] is True
     assert "혜택 제외" in result["reason"]
+
+
+def test_the_quote_call_carries_every_choice_the_service_has():
+    """The panel's quote schema must accept what the service accepts.
+
+    v0.7.6 shipped the 혜택 제외 toggle only on the service schema, and the
+    panel's own call was rejected by the WebSocket command until this was
+    pinned down.
+    """
+    import voluptuous as vol
+
+    from custom_components.card_benefit import QUOTE_FIELDS, QUOTE_SCHEMA
+
+    service = QUOTE_SCHEMA(
+        {
+            "card": "shinhan_0330",
+            "merchant": "이마트",
+            "amount": 30_000,
+            "no_benefit": True,
+        }
+    )
+    panel = vol.Schema(QUOTE_FIELDS)(
+        {
+            "card": "shinhan_0330",
+            "merchant": "이마트",
+            "amount": 30_000,
+            "no_benefit": True,
+        }
+    )
+
+    assert service["no_benefit"] is True
+    assert panel["no_benefit"] is True

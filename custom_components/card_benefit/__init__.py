@@ -137,6 +137,21 @@ QUOTE_SCHEMA = CARD_SCHEMA.extend(
     }
 )
 
+# The panel's own quote call. It carries the same choices as the service, so a
+# field the service accepts is never missing from the panel.
+QUOTE_FIELDS = {
+    vol.Required("card"): cv.string,
+    vol.Required("merchant"): cv.string,
+    vol.Required("amount"): vol.Coerce(float),
+    vol.Optional("channel"): vol.In(CHANNELS),
+    vol.Optional("currency"): cv.string,
+    vol.Optional("foreign"): cv.boolean,
+    vol.Optional("krw_amount"): vol.Coerce(float),
+    vol.Optional("markup_pct"): vol.Coerce(float),
+    vol.Optional("no_benefit"): cv.boolean,
+    vol.Optional("at"): cv.string,
+}
+
 TEST_TEMPLATE_SCHEMA = vol.Schema(
     {
         vol.Optional("card"): cv.string,
@@ -2279,15 +2294,7 @@ async def _ws_remove_transaction(
 @websocket_api.websocket_command(
     {
         vol.Required("type"): "card_benefit/quote",
-        vol.Required("card"): cv.string,
-        vol.Required("merchant"): cv.string,
-        vol.Required("amount"): vol.Coerce(float),
-        vol.Optional("channel"): vol.In(CHANNELS),
-        vol.Optional("currency"): cv.string,
-        vol.Optional("foreign"): cv.boolean,
-        vol.Optional("krw_amount"): vol.Coerce(float),
-        vol.Optional("markup_pct"): vol.Coerce(float),
-        vol.Optional("at"): cv.string,
+        **QUOTE_FIELDS,
     }
 )
 @websocket_api.async_response
