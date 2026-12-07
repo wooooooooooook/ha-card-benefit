@@ -289,7 +289,7 @@ uv pip install --python ~/card-benefit-venv/bin/python \
 `lru-dict` 1.4.1 override는 HA 2026.2가 고정한 1.3.0이 Windows용 휠이
 없어 빌드에 실패하기 때문입니다(소스 빌드 도구가 없는 환경에서도 동작).
 
-파서(실제 신한 샘플 2건·오타·취소·해외·스미싱), 기간 경계, 규칙 엔진(순서·
+파서(실제 신한 샘플 — 기본·라벨형·해외·오타·취소·스미싱), 기간 경계, 규칙 엔진(순서·
 Plan Day·일/월 횟수·1회 상한·한도 소진·취소 복원·실적 제외·외화 환산),
 환율 캐시·폴백·API 응답 검증, storage,
 config flow(entry·카드 subentry·options)를 검사합니다.
