@@ -251,6 +251,12 @@ class Area:
     channels: frozenset[str] | None = None
     categories: frozenset[str] = frozenset()
     exclude_keywords: tuple[str, ...] = ()
+    # The stores the area pays for. An empty tuple means every merchant of the
+    # category, which is how every area behaved before the field existed; a
+    # listed area (the Time Plan cafe) applies only where the merchant name
+    # contains one of the entries, so classifying a shop as the category by
+    # hand cannot earn a benefit the card never pays.
+    merchants: tuple[str, ...] = ()
     priority: int = 0
 
     def time_allowed(self, local_time: time) -> bool:
@@ -268,6 +274,23 @@ class Area:
     def weekday_allowed(self, weekday: int) -> bool:
         """Return True when the area applies on the given weekday."""
         return self.weekdays is None or weekday in self.weekdays
+
+    def merchant_allowed(self, merchant: str | None) -> bool:
+        """Return True when the store is one the area pays for.
+
+        Matching is a case-insensitive substring test on the merchant name, the
+        same rule the category dictionary uses, so a branch suffix
+        (``스타벅스 강남``) or a smart order label (``스타벅스 사이렌오더``) still
+        matches the brand.
+        """
+        if not self.merchants:
+            return True
+        name = (merchant or "").casefold()
+        return any(
+            str(keyword).casefold() in name
+            for keyword in self.merchants
+            if str(keyword).strip()
+        )
 
 
 @dataclass(slots=True)

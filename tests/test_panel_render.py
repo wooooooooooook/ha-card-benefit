@@ -279,6 +279,43 @@ def test_rules_tab_still_renders_its_sections():
     assert "서비스 · 영역 · 적용 조건" in html
 
 
+def test_the_area_editor_shows_the_allowed_merchants():
+    """The cafe whitelist is visible where the area is edited."""
+    context = _context()
+    data = _panel_data()
+    data["rules"]["services"][0]["areas"][0]["merchants"] = ["스타벅스", "이디야"]
+    panel = _make_panel(context, data)
+    context.set("p", panel)
+    context.eval('p._tab = "rules"; p._render();')
+
+    html = context.eval("p.shadowRoot.innerHTML")
+    assert "대상 가맹점" in html
+    assert "스타벅스, 이디야" in html
+
+
+def test_saving_the_rules_keeps_the_allowed_merchants():
+    """An area saved from the editor keeps its list instead of dropping it."""
+    context = _context()
+    data = _panel_data()
+    data["rules"]["services"][0]["areas"][0]["merchants"] = ["스타벅스", "이디야"]
+    panel = _make_panel(context, data)
+    context.set("p", panel)
+    context.eval(
+        """
+        p.shadowRoot.querySelector = (selector) =>
+          selector.includes('data-field="merchants"')
+            ? { value: "스타벅스, 이디야" }
+            : null;
+        p.shadowRoot.querySelectorAll = () => [];
+        globalThis.saved = p._collectRules();
+        """
+    )
+
+    assert context.eval("saved.services[0].areas[0].merchants.join()") == (
+        "스타벅스,이디야"
+    )
+
+
 def test_card_tag_separates_cards_with_the_same_product_name():
     """The last digits of the slug distinguish two cards of one product."""
     context = _context()
