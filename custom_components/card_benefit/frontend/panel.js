@@ -105,6 +105,22 @@ function fromLocalInput(value) {
   return date.toISOString();
 }
 
+// 해외 결제의 혜택 확정은 할인율 하나로 양방향 계산한다. 혜택은 원 단위로
+// 버림(엔진의 int 처리와 같다), 사용금액은 반올림한다. 할인율이 없으면 0원.
+function benefitFromCharge(charge, rate) {
+  const value = Number(charge || 0);
+  const ratio = Number(rate || 0);
+  if (!(value > 0) || !(ratio > 0)) return 0;
+  return Math.floor(value * ratio);
+}
+
+function chargeFromBenefit(benefit, rate) {
+  const value = Number(benefit || 0);
+  const ratio = Number(rate || 0);
+  if (!(value > 0) || !(ratio > 0)) return 0;
+  return Math.round(value / ratio);
+}
+
 class CardBenefitPanel extends HTMLElement {
   constructor() {
     super();
@@ -330,7 +346,13 @@ class CardBenefitPanel extends HTMLElement {
     if (manual) {
       const parts = [`1 ${code} = ${this._won(rate)} 기준`];
       if (base > 0) parts.push(`매매기준율 ${this._won(base)}`);
-      if (krw > 0) parts.push(`카드사 청구 ${this._won(krw)} 직접 입력`);
+      if (krw > 0) {
+        parts.push(
+          tx?.benefit_confirmed
+            ? `카드사 청구 ${this._won(krw)} (혜택 확정 기준)`
+            : `카드사 청구 ${this._won(krw)} 직접 입력`
+        );
+      }
       return `<div class="rate">${parts.join(" · ")}</div>`;
     }
     const parts = [`적용 환율 1 ${code} = ${this._won(rate)}`];
@@ -404,7 +426,6 @@ class CardBenefitPanel extends HTMLElement {
     const spent = Number(service.used_spend || 0);
     const remaining = Number(service.remaining || 0);
     const manualBenefit = Number(service.manual_discount || 0);
-    const detected = Number(service.used_spend || 0);
     const autoBenefit = Number(service.detected_discount || 0);
     const totalBenefit = Number(service.discount || 0);
     const benefitDiff = totalBenefit - autoBenefit;
@@ -466,27 +487,35 @@ class CardBenefitPanel extends HTMLElement {
         </div>`
       )
       .join("");
-    const suggestionBlock =
-      manualBenefit !== 0
-        ? `<div class="benefit-diff">
-            <span>계산 ${this._won(autoBenefit)}</span>
-            <span>수동 입력 ${this._won(totalBenefit)}</span>
-            <strong>차이 ${this._signedWon(benefitDiff)}</strong>
-          </div>
-          ${
-            benefitDiff > 0
-              ? `<div class="suggestions">
-                  <div class="suggestions-title">역추적 추천 · 미배정 거래로 차이를 맞춰보기</div>
-                  ${
-                    suggestionRows ||
-                    '<div class="suggestion-empty">차이를 만들 수 있는 미배정 거래가 없습니다. 거래 탭에서 직접 카테고리를 지정하세요.</div>'
-                  }
-                </div>`
-              : benefitDiff < 0
-                ? '<div class="suggestion-note">자동 계산이 수동 입력보다 큽니다. 미배정 거래를 더 배정해서는 차이를 줄일 수 없습니다.</div>'
-                : ""
-          }`
-        : "";
+    const suggestionBlock = `<div class="benefit-diff">
+        <span>계산 ${this._won(autoBenefit)}</span>
+        <span>보정 ${this._signedWon(manualBenefit)}</span>
+        <strong>적용 ${this._won(totalBenefit)}</strong>
+      </div>
+      ${
+        manualBenefit !== 0 && benefitDiff > 0
+          ? `<div class="suggestions">
+              <div class="suggestions-title">역추적 추천 · 미배정 거래로 차이를 맞춰보기</div>
+              ${
+                suggestionRows ||
+                '<div class="suggestion-empty">차이를 만들 수 있는 미배정 거래가 없습니다. 거래 탭에서 직접 카테고리를 지정하세요.</div>'
+              }
+            </div>`
+          : manualBenefit !== 0 && benefitDiff < 0
+            ? '<div class="suggestion-note">자동 계산이 보정보다 큽니다. 미배정 거래를 더 배정해서는 차이를 줄일 수 없습니다.</div>'
+            : ""
+      }`;
+    const serviceId = escapeHtml(service.service || service.id || "");
+    const adjustBlock = `<form class="service-adjust" data-service="${serviceId}">
+        <input type="number" step="1" inputmode="numeric" placeholder="혜택 보정" aria-label="${escapeHtml(
+          service.name || service.service
+        )} 혜택 보정 금액" data-service-amount>
+        <button type="submit">보정 적용</button>
+        <button type="button" data-service-reset${
+          manualBenefit === 0 ? " disabled" : ""
+        }>초기화</button>
+      </form>
+      <p class="service-hint">보정은 계산된 혜택에 더하는 값입니다. 음수는 차감, 초기화는 0원으로 되돌립니다.</p>`;
 
     return `<article class="service-card">
       <div class="service-head">
@@ -509,13 +538,12 @@ class CardBenefitPanel extends HTMLElement {
       <div class="progress small"><span style="width:${rate}%"></span></div>
       <div class="service-sub">받은 혜택 ${this._won(
         totalBenefit
-      )} · 이용 ${this._won(detected)} · 소진 ${this._percent(
-        rate
-      )}</div>
+      )} · 이용 ${this._won(spent)} · 소진 ${this._percent(rate)}</div>
       ${suggestionBlock}
       <div class="areas">${
         areaRows || '<div class="empty small">영역이 없습니다.</div>'
       }</div>
+      ${adjustBlock}
     </article>`;
   }
 
@@ -657,6 +685,15 @@ class CardBenefitPanel extends HTMLElement {
         .stat .adjust input#adjust-amount { width: 96px; }
         .stat .adjust input#adjust-month { width: 118px; }
         .stat .adjust button { padding: 6px 10px; font-size: 12px; }
+        .service-adjust { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--divider-color); }
+        .service-adjust input {
+          font: inherit; color: var(--primary-text-color); min-width: 0; width: 132px;
+          background: var(--secondary-background-color); border: 1px solid var(--divider-color);
+          border-radius: 8px; padding: 6px 8px; font-size: 12px;
+        }
+        .service-adjust button { padding: 6px 10px; font-size: 12px; }
+        .service-adjust button:disabled { opacity: 0.45; cursor: default; }
+        .service-hint { color: var(--secondary-text-color); font-size: 10px; line-height: 1.5; margin: 6px 0 0; }
         .section-head { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: baseline; margin: 24px 0 12px; }
         .section-head h2 { font-size: 18px; font-weight: 500; margin: 0; }
         .section-head span { color: var(--secondary-text-color); font-size: 12px; }
@@ -791,6 +828,7 @@ class CardBenefitPanel extends HTMLElement {
                       <input id="adjust-amount" type="number" inputmode="numeric" placeholder="금액" aria-label="전월 실적 보정 금액">
                       <input id="adjust-month" type="month" aria-label="보정할 월 (비우면 전월)">
                       <button type="submit">보정</button>
+                      <button type="button" id="adjust-reset">초기화</button>
                     </form>
                   </div>
                   <div class="stat"><span>이번 달 혜택 거래</span><strong>${transactions.toLocaleString(
@@ -849,6 +887,20 @@ class CardBenefitPanel extends HTMLElement {
         await this._adjustSpend();
       });
     }
+    const adjustReset = this.shadowRoot.getElementById("adjust-reset");
+    if (adjustReset) {
+      adjustReset.addEventListener("click", () => this._resetSpendAdjustment());
+    }
+    this.shadowRoot.querySelectorAll("form.service-adjust").forEach((form) => {
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        await this._applyServiceBenefit(form);
+      });
+      const reset = form.querySelector("[data-service-reset]");
+      if (reset) {
+        reset.addEventListener("click", () => this._applyServiceBenefit(form, true));
+      }
+    });
     const quoteForm = this.shadowRoot.getElementById("quote-form");
     if (quoteForm) {
       quoteForm.addEventListener("submit", async (event) => {
@@ -892,6 +944,58 @@ class CardBenefitPanel extends HTMLElement {
       this._status = `${this._won(amount)} 전월 실적 보정을 ${
         month || "전월"
       }에 추가했습니다.`;
+    } catch (err) {
+      this._status = `보정 실패: ${err.message || err}`;
+    }
+    await this._loadOverview();
+  }
+
+  async _resetSpendAdjustment() {
+    if (!this._card) return;
+    const monthInput = this.shadowRoot.getElementById("adjust-month");
+    const month = String(monthInput?.value || "").trim();
+    try {
+      const result = await this._ws({
+        type: "card_benefit/reset_spend_adjustment",
+        card: this._card,
+        ...(month ? { month } : {}),
+      });
+      this._status = result.removed
+        ? `${month || "전월"} 실적 보정 ${result.removed}건을 지웠습니다.`
+        : `${month || "전월"}에 지울 실적 보정이 없습니다.`;
+    } catch (err) {
+      this._status = `초기화 실패: ${err.message || err}`;
+    }
+    await this._loadOverview();
+  }
+
+  async _applyServiceBenefit(form, reset = false) {
+    if (!this._card) return;
+    const service = form.dataset.service;
+    const input = form.querySelector("[data-service-amount]");
+    const amount = Number(input?.value || 0);
+    if (!reset && (!Number.isFinite(amount) || amount === 0)) {
+      this._status = "보정할 금액을 입력하세요. (음수는 차감)";
+      this._render();
+      return;
+    }
+
+    try {
+      const result = await this._ws({
+        type: "card_benefit/set_service_benefit",
+        card: this._card,
+        service,
+        ...(reset ? { reset: true } : { amount }),
+      });
+      if (reset) {
+        this._status = "혜택 보정을 초기화했습니다. 계산된 혜택으로 돌아갑니다.";
+      } else {
+        this._status = `혜택 보정 ${this._signedWon(
+          amount
+        )}을 적용했습니다. 적용 혜택 ${this._won(result.discount)} · 남은 한도 ${this._won(
+          result.remaining
+        )}`;
+      }
     } catch (err) {
       this._status = `보정 실패: ${err.message || err}`;
     }
@@ -943,7 +1047,11 @@ class CardBenefitPanel extends HTMLElement {
           }</td>
           <td class="amount">${this._amount(tx)}</td>
           <td class="amount">${this._won(tx.benefit_base)}</td>
-          <td class="amount benefit">${this._won(tx.benefit)}</td>
+          <td class="amount benefit">${this._won(tx.benefit)}${
+            tx.benefit_confirmed || tx.confirmed_benefit != null
+              ? ' <span class="tag-badge">확정</span>'
+              : ""
+          }</td>
           <td>${
             escapeHtml(categories) || '<span class="muted">미분류</span>'
           }</td>
@@ -1128,6 +1236,13 @@ class CardBenefitPanel extends HTMLElement {
         .preview-card { display: grid; gap: 3px; padding: 10px 12px; border-radius: 8px; background: var(--secondary-background-color); font-size: 13px; }
         .preview-card div { display: flex; gap: 10px; justify-content: space-between; align-items: baseline; }
         .preview-card small { color: var(--secondary-text-color); font-size: 12px; }
+        .benefit-box { margin: 12px 0 4px; padding: 12px; border: 1px solid var(--divider-color); border-radius: 10px; background: var(--secondary-background-color); }
+        .benefit-state { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; font-size: 13px; margin-bottom: 4px; }
+        .benefit-state strong { font-weight: 600; }
+        .benefit-state button { padding: 4px 10px; font-size: 12px; }
+        .benefit-box .field { margin: 8px 0; }
+        .benefit-box .actions { margin-top: 6px; }
+        .benefit-box .hint { margin: 8px 0 0; font-size: 12px; }
         .preview-note { color: var(--secondary-text-color); font-size: 12px; line-height: 1.5; padding: 4px 0; }
         .preview-note.error { color: var(--error-color); }
         @media (min-width: 761px) {
@@ -1378,13 +1493,119 @@ class CardBenefitPanel extends HTMLElement {
     if (confirm) {
       confirm.addEventListener("click", () => this._deleteTransaction());
     }
-    const keep = root.getElementById("delete-cancel");
-    if (keep) {
-      keep.addEventListener("click", () => {
-        this._confirmDelete = false;
-        this._render();
-      });
+    const confirmBenefit = root.getElementById("confirm-benefit");
+    if (confirmBenefit) {
+      confirmBenefit.addEventListener("click", () =>
+        this._confirmBenefit("from-benefit")
+      );
     }
+    const confirmKrw = root.getElementById("confirm-krw");
+    if (confirmKrw) {
+      confirmKrw.addEventListener("click", () =>
+        this._confirmBenefit("from-krw")
+      );
+    }
+    const resetBenefit = root.getElementById("reset-benefit");
+    if (resetBenefit) {
+      resetBenefit.addEventListener("click", () => this._confirmBenefit("reset"));
+    }
+    this._attachBenefitPreview();
+  }
+
+  _attachBenefitPreview() {
+    const root = this.shadowRoot;
+    const rate = Number(this._selected?.applied_rate || 0);
+    const krwInput = root.getElementById("edit-krw-amount");
+    const benefitInput = root.getElementById("edit-confirmed-benefit");
+    const krwPreview = root.getElementById("edit-krw-preview");
+    const benefitPreview = root.getElementById("edit-benefit-preview");
+
+    const showKrwPreview = () => {
+      if (!krwInput || !krwPreview) return;
+      const charge = Number(krwInput.value || 0);
+      krwPreview.textContent = charge > 0
+        ? rate > 0
+          ? this._won(benefitFromCharge(charge, rate))
+          : "적용 할인율 없음"
+        : "-";
+    };
+    const showBenefitPreview = (reflect) => {
+      if (!benefitInput || !benefitPreview) return;
+      const benefit = Number(benefitInput.value || 0);
+      if (benefit <= 0 || rate <= 0) {
+        benefitPreview.textContent = rate > 0 ? "-" : "적용 할인율 없음";
+        return;
+      }
+      const charge = chargeFromBenefit(benefit, rate);
+      benefitPreview.textContent = this._won(charge);
+      // Editing the benefit previews the charge in the field that will be
+      // saved, so confirming and saving agree on the same number.
+      if (reflect && krwInput) {
+        krwInput.value = String(charge);
+        showKrwPreview();
+      }
+    };
+
+    showKrwPreview();
+    showBenefitPreview(false);
+    if (krwInput) krwInput.addEventListener("input", showKrwPreview);
+    if (benefitInput) {
+      benefitInput.addEventListener("input", () => showBenefitPreview(true));
+    }
+  }
+
+  async _confirmBenefit(mode) {
+    if (!this._selected) return;
+    const root = this.shadowRoot;
+    const payload = {
+      type: "card_benefit/update_transaction",
+      card: this._selected.card_slug || this._card,
+      transaction_id: this._selected.id,
+    };
+
+    if (mode === "from-krw") {
+      const charge = Number(root.getElementById("edit-krw-amount")?.value || 0);
+      if (!(charge > 0)) {
+        this._status = "청구 원화 금액을 입력하세요.";
+        this._render();
+        return;
+      }
+      payload.krw_amount = charge;
+      payload.confirm_benefit_from_krw = true;
+    } else if (mode === "from-benefit") {
+      const benefit = Number(
+        root.getElementById("edit-confirmed-benefit")?.value || 0
+      );
+      if (!(benefit > 0)) {
+        this._status = "실제 받은 혜택 금액을 입력하세요.";
+        this._render();
+        return;
+      }
+      payload.confirmed_benefit = benefit;
+      payload.recalculate_krw = true;
+    } else {
+      payload.reset_benefit_confirmation = true;
+    }
+
+    try {
+      const result = (await this._ws(payload)) || {};
+      if (result.warning) {
+        this._status = result.warning;
+      } else if (mode === "from-krw") {
+        this._status = `사용금액 ${this._won(
+          result.krw_amount
+        )} 기준으로 혜택 ${this._won(result.confirmed_benefit)}을 확정했습니다.`;
+      } else if (mode === "from-benefit") {
+        this._status = `혜택 ${this._won(
+          result.confirmed_benefit
+        )}으로 사용금액 ${this._won(result.krw_amount)}을 역계산했습니다.`;
+      } else {
+        this._status = "혜택 확정을 해제했습니다. 예측 혜택으로 돌아갑니다.";
+      }
+    } catch (err) {
+      this._status = `확정 실패: ${err.message || err}`;
+    }
+    await this._loadTransactions();
   }
 
   _renderEditorModal(tx) {
@@ -1434,11 +1655,46 @@ class CardBenefitPanel extends HTMLElement {
       : `<button class="danger" id="delete">삭제</button>`;
 
     const foreign = (tx.currency || "KRW") !== "KRW";
+    const appliedRate = Number(tx.applied_rate || 0);
+    const confirmedBenefit =
+      tx.confirmed_benefit === null || tx.confirmed_benefit === undefined
+        ? null
+        : Number(tx.confirmed_benefit);
+    const benefitState =
+      confirmedBenefit === null
+        ? `예측 ${this._won(tx.benefit)}`
+        : `확정 ${this._won(confirmedBenefit)}`;
+    // A foreign charge is an estimate until the card app shows what was
+    // billed. Either side can be entered: the charge confirms the benefit it
+    // earns, and the real benefit derives the charge with the applied rate.
+    const benefitBlock = foreign
+      ? `<div class="benefit-box">
+          <div class="benefit-state">
+            <span>적용 할인율 <strong>${this._percent(
+              appliedRate * 100
+            )}</strong></span>
+            <span id="edit-benefit-state">현재 ${escapeHtml(benefitState)}</span>
+            ${
+              confirmedBenefit === null
+                ? ""
+                : '<button type="button" id="reset-benefit">확정 해제</button>'
+            }
+          </div>
+          <div class="field"><span>청구 원화 금액</span><input type="number" inputmode="numeric" step="1" id="edit-krw-amount" value="${escapeHtml(
+            Number(tx.krw_amount || 0) || ""
+          )}" placeholder="카드사 앱의 청구 금액"></div>
+          <div class="preview-card"><div><span>이 금액의 예상 혜택</span><strong id="edit-krw-preview">-</strong></div></div>
+          <div class="actions"><button type="button" id="confirm-krw">사용금액 확정 → 혜택 확정</button></div>
+          <div class="field"><span>실제 받은 혜택</span><input type="number" inputmode="numeric" step="1" id="edit-confirmed-benefit" value="${escapeHtml(
+            confirmedBenefit === null ? "" : confirmedBenefit
+          )}" placeholder="카드사 앱의 혜택 금액"></div>
+          <div class="preview-card"><div><span>역계산 사용금액</span><strong id="edit-benefit-preview">-</strong></div></div>
+          <div class="actions"><button type="button" id="confirm-benefit">혜택 확정 → 사용금액 역계산</button></div>
+          <p class="hint">청구 금액을 넣고 확정하면 그 금액의 예측 혜택이 확정되고, 실제 혜택을 넣고 확정하면 적용 할인율로 청구 금액을 역계산합니다. 확정한 거래는 환율이 바뀌어도 혜택이 흔들리지 않습니다.</p>
+        </div>`
+      : "";
     const amountField = foreign
-      ? `<div class="field"><span>청구 원화 금액</span><input type="number" inputmode="numeric" step="1" id="edit-krw-amount" value="${escapeHtml(
-          Number(tx.krw_amount || 0) || ""
-        )}" placeholder="카드사 앱의 청구 금액"></div>
-        <p class="hint">전표 매입 뒤 카드사 앱에 뜨 청구 금액을 넣으면 그 금액으로 계산합니다(환율 재계산 없음).</p>`
+      ? ""
       : `<div class="field"><span>금액</span><input type="number" inputmode="decimal" step="any" id="edit-amount" value="${escapeHtml(
           Number(tx.amount || 0) || ""
         )}"></div>`;
@@ -1453,11 +1709,14 @@ class CardBenefitPanel extends HTMLElement {
                 shared ? `${escapeHtml(cardName)} · ` : ""
               }${escapeHtml(formatTime(tx.occurred_at))} · ${this._amount(
                 tx
-              )} · 혜택 ${this._won(tx.benefit)}</div>
+              )} · 혜택 ${this._won(tx.benefit)}${
+                confirmedBenefit === null ? "" : " (확정)"
+              }</div>
             </div>
             <button class="icon" id="editor-close" aria-label="닫기">×</button>
           </div>
           ${this._exchangeNote(tx)}
+          ${benefitBlock}
           ${amountField}
           <div class="field"><span>채널</span><select id="channel">${channelOptions}</select></div>
           <div class="field"><span>태그</span><div class="checks">${flagInputs}</div></div>

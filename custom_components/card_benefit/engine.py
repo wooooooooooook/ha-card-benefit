@@ -680,7 +680,19 @@ def evaluate(
         )
         rate = area.rate * (2 if plan_day else 1)
 
-        if area.fixed_amount is not None:
+        # The benefit the card really gave wins over the rate estimate: the
+        # owner reads it on the statement after the overseas charge settles.
+        # The per-transaction cap and the limit are not applied to it (the
+        # amount is already what the card paid), but what is left of the
+        # service limit and of the monthly cap still clamps it.
+        confirmed = (
+            None
+            if transaction.confirmed_benefit is None
+            else max(0.0, float(int(transaction.confirmed_benefit)))
+        )
+        if confirmed is not None:
+            discount = confirmed
+        elif area.fixed_amount is not None:
             discount = min(area.fixed_amount, base)
         else:
             discount = base * rate
@@ -695,7 +707,9 @@ def evaluate(
                 {
                     "id": transaction.id,
                     "merchant": transaction.merchant,
-                    "reason": "할인액 0",
+                    "reason": (
+                        "확정 혜택 0원" if confirmed is not None else "할인액 0"
+                    ),
                 }
             )
             continue
@@ -726,6 +740,12 @@ def evaluate(
                 "spent": spend,
                 "eligible": base,
                 "rate": rate,
+                # The panel shows the rate that produced the benefit and
+                # whether the amount is the card's real benefit or an
+                # estimate, so a confirmed row can be recognised everywhere.
+                "applied_rate": rate,
+                "confirmed_benefit": confirmed,
+                "benefit_confirmed": confirmed is not None,
                 "plan_day": plan_day,
                 "discount": discount,
             }
@@ -948,6 +968,86 @@ def quote(
         }
     )
     return result
+
+
+def transaction_rate(
+    profile: CardProfile,
+    transactions: Iterable[Transaction],
+    transaction: Transaction,
+    now: datetime,
+    *,
+    group_transactions: Iterable[Transaction] | None = None,
+    manual_usage: Mapping[str, float] | None = None,
+    manual_benefit: Mapping[str, float] | None = None,
+) -> dict[str, Any] | None:
+    """Return the discount rate the engine applies to one stored transaction.
+
+    The panel needs the rate to turn a confirmed benefit back into the won
+    charge (역산) and to preview a benefit before it is confirmed. Plan Day
+    doubles the rate for the first Time/Daily Plan purchase of the month, so
+    the transaction itself is left out of the evaluation that decides whether
+    that chance is still open. ``None`` means the purchase falls in no benefit
+    area, so no rate can be applied to it.
+    """
+    if transaction.occurred_at is None:
+        return None
+
+    ledger = [
+        item
+        for item in transactions
+        if item.occurred_at is not None and item.id != transaction.id
+    ]
+    baseline = evaluate(
+        profile,
+        ledger,
+        now,
+        group_transactions=(
+            None
+            if group_transactions is None
+            else [
+                item
+                for item in group_transactions
+                if item.occurred_at is not None and item.id != transaction.id
+            ]
+        ),
+        manual_usage=manual_usage,
+        manual_benefit=manual_benefit,
+    )
+
+    tz = profile.timezone or now.tzinfo
+    local = transaction.occurred_at.astimezone(tz)
+    values = effective_categories(profile, transaction)
+    matched = _match_area(profile, transaction, local, values)
+    if matched is None:
+        return None
+
+    service, area = matched
+    plan_day_used = any(
+        item.get("plan_day") and item.get("service") == service.id
+        for item in baseline.discounts
+    )
+    plan_day = bool(
+        profile.plan_day
+        and local.day == 1
+        and service.id in PLAN_DAY_SERVICES
+        and not plan_day_used
+        and categories.OVERSEAS not in values
+    )
+    rate = area.rate * (2 if plan_day else 1)
+    after_service = baseline.services.get(service.id)
+
+    return {
+        "service": service.id,
+        "service_name": service.name,
+        "area": area.id,
+        "area_name": area.name,
+        "rate": rate,
+        "plan_day": plan_day,
+        "fixed_amount": area.fixed_amount,
+        "per_txn_cap": area.per_txn_cap,
+        "no_benefit": TAG_NO_BENEFIT in transaction.tags,
+        "remaining": after_service.remaining if after_service is not None else 0.0,
+    }
 
 
 def suggest_assignments(
