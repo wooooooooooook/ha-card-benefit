@@ -123,6 +123,11 @@ class Transaction:
     raw: str = ""
     manual: bool = False
     counts_qualifying: bool = True
+    # The benefit the card really gave (해외 결제는 청구 금액과 환율이 확정된
+    # 뒤에야 알 수 있다). When set, the engine uses it as the discount instead
+    # of the rate estimate; the service limit and the monthly cap still clamp
+    # it, so a confirmed amount can never exceed what the card would pay.
+    confirmed_benefit: float | None = None
 
     @property
     def channel(self) -> str:
@@ -188,6 +193,7 @@ class Transaction:
             "raw": self.raw,
             "manual": self.manual,
             "counts_qualifying": self.counts_qualifying,
+            "confirmed_benefit": self.confirmed_benefit,
         }
 
     @classmethod
@@ -219,6 +225,11 @@ class Transaction:
             raw=data.get("raw", ""),
             manual=bool(data.get("manual")),
             counts_qualifying=bool(data.get("counts_qualifying", True)),
+            confirmed_benefit=(
+                None
+                if data.get("confirmed_benefit") is None
+                else float(data["confirmed_benefit"])
+            ),
         )
 
 

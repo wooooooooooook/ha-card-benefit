@@ -108,8 +108,18 @@ UPDATE_TRANSACTION_SCHEMA = CARD_SCHEMA.extend(
         vol.Optional("channel"): vol.In(CHANNELS),
         vol.Optional("tags"): vol.All(cv.ensure_list, [cv.string]),
         vol.Optional("categories"): vol.All(cv.ensure_list, [cv.string]),
+        # 해외 결제 혜택 확정: 실제 혜택 금액을 저장하고, 원하면 그 금액으로
+        # 청구 원화 금액을 역계산하거나 반대로 사용금액에서 혜택을 확정한다.
+        vol.Optional("confirmed_benefit"): vol.Any(None, vol.Coerce(float)),
+        vol.Optional("recalculate_krw"): cv.boolean,
+        vol.Optional("confirm_benefit_from_krw"): cv.boolean,
+        vol.Optional("reset_benefit_confirmation"): cv.boolean,
     }
 )
+
+# ``None`` is a meaningful value for confirmed_benefit (해제), so a value that
+# was not sent at all is marked by this sentinel instead of by None.
+_UNSET: Any = object()
 
 ADJUST_SPEND_SCHEMA = CARD_SCHEMA.extend(
     {
@@ -175,6 +185,16 @@ ADD_TRANSACTION_SCHEMA = CARD_SCHEMA.extend(
         vol.Optional("memo"): cv.string,
     }
 )
+
+
+def _benefit_value(value: Any) -> float | None:
+    """Return a confirmed benefit as whole won, or None to clear it."""
+    if value is None:
+        return None
+    amount = float(value)
+    if amount < 0:
+        raise HomeAssistantError("Benefit must not be negative")
+    return float(int(round(amount)))
 
 
 def _parse_post_time(value: Any) -> datetime | None:
@@ -730,6 +750,58 @@ class CardBenefitRuntime(CardLookup):
         self.async_recompute()
         for item in touched:
             item.async_save()
+
+    async def async_set_service_benefit_offset(
+        self,
+        slug: str,
+        service_id: str,
+        amount: float | None = None,
+        *,
+        reset: bool = False,
+    ) -> dict[str, Any]:
+        """Correct the benefit offset of one service from the panel.
+
+        The panel enters the correction itself (혜택 보정), while the number
+        entity enters the actual total. Both end up as the same signed offset,
+        so the two ways of correcting never count the same benefit twice. A
+        reset stores zero and brings the service back to the detected amount.
+        """
+        profile = self.profile_for(slug)
+        if profile is None:
+            raise HomeAssistantError(f"Unknown card: {slug}")
+        if profile.service(service_id) is None:
+            raise HomeAssistantError(f"Unknown service: {service_id}")
+
+        offset = 0.0 if reset or amount is None else float(round(float(amount)))
+        store = self.store_for(slug)
+        period = self._period(profile)
+        store.set_benefit(slug, period.key, service_id, offset)
+
+        touched = {store}
+        if len(self.group_members(profile)) > 1:
+            # A shared limit has one correction: the screen's card keeps it
+            # and the other members stay without one.
+            for member in self.group_members(profile):
+                if member == slug:
+                    continue
+                other = self.store_for(member)
+                other.set_benefit(member, period.key, service_id, 0)
+                touched.add(other)
+        self.async_recompute()
+        for item in touched:
+            item.async_save()
+
+        state = self.state(slug)
+        service = None if state is None else state.services.get(service_id)
+        return {
+            "updated": True,
+            "service": service_id,
+            "manual_discount": 0.0 if service is None else service.manual_discount,
+            "detected_discount": 0.0 if service is None else service.detected_discount,
+            "discount": 0.0 if service is None else service.discount,
+            "remaining": 0.0 if service is None else service.remaining,
+            "limit": 0.0 if service is None else service.limit,
+        }
 
     async def async_set_service_usage(
         self, slug: str, service_id: str, amount: float
@@ -1335,7 +1407,11 @@ class CardBenefitRuntime(CardLookup):
         categories: Iterable[str] | None = None,
         amount: float | None = None,
         krw_amount: float | None = None,
-    ) -> bool:
+        confirmed_benefit: float | None | object = _UNSET,
+        recalculate_krw: bool = False,
+        confirm_benefit_from_krw: bool = False,
+        reset_benefit_confirmation: bool = False,
+    ) -> dict[str, Any] | bool:
         """Replace the editable fields of a transaction.
 
         The panel edits a group screen, so the transaction can belong to a
@@ -1343,6 +1419,12 @@ class CardBenefitRuntime(CardLookup):
         the whole group is recomputed afterwards. ``amount`` corrects a won
         purchase, ``krw_amount`` the real won charge of a foreign one after
         the 전표 was bought (it then stops following the exchange rate).
+
+        A foreign charge is only an estimate until the card app shows the
+        billed amount and the benefit it paid. ``confirmed_benefit`` stores
+        that real benefit, ``recalculate_krw`` derives the won charge from it,
+        ``confirm_benefit_from_krw`` freezes the predicted benefit of a given
+        charge, and ``reset_benefit_confirmation`` goes back to the estimate.
         """
         located = self._locate_transaction(slug, transaction_id)
         if located is None:
@@ -1417,6 +1499,71 @@ class CardBenefitRuntime(CardLookup):
                     continue
                 other.categories = chosen
 
+        profile = self.profile_for(self.primary_slug(slug)) or self.profile_for(slug)
+        notes: dict[str, Any] = {}
+        warning: str | None = None
+        rate_info: dict[str, Any] | None = None
+        wants_benefit = (
+            confirmed_benefit is not _UNSET
+            or recalculate_krw
+            or confirm_benefit_from_krw
+            or reset_benefit_confirmation
+        )
+
+        if reset_benefit_confirmation:
+            # Back to the estimate: the benefit follows the rate again.
+            target.confirmed_benefit = None
+        elif confirmed_benefit is not _UNSET:
+            target.confirmed_benefit = _benefit_value(confirmed_benefit)
+
+        rate = 0.0
+        if wants_benefit and profile is not None:
+            rate_info = self._transaction_rate_info(slug, target)
+            if rate_info is not None and not rate_info.get("no_benefit"):
+                rate = float(rate_info.get("rate") or 0.0)
+
+            if confirm_benefit_from_krw:
+                # The charge is what the owner knows; the benefit of that
+                # charge is computed once by the engine (so the per-transaction
+                # cap, the service limit and the monthly cap apply) and stored
+                # as the confirmed amount.
+                previous = target.confirmed_benefit
+                target.confirmed_benefit = None
+                predicted = self._predicted_benefit(profile, target)
+                if predicted is None:
+                    target.confirmed_benefit = previous
+                    warning = (
+                        "한도나 적용 영역이 없어 확정할 혜택을 계산하지 못했습니다."
+                    )
+                else:
+                    target.confirmed_benefit = float(predicted)
+            elif recalculate_krw and target.confirmed_benefit is not None:
+                # The real benefit is what the owner knows; the charge it
+                # came from is derived with the rate the card applied.
+                if rate <= 0:
+                    warning = (
+                        "혜택 제외로 표시된 거래는 사용금액을 역계산하지 않습니다."
+                        if rate_info is not None and rate_info.get("no_benefit")
+                        else "적용 영역이 없어 사용금액을 역계산하지 못했습니다."
+                    )
+                else:
+                    won = float(round(target.confirmed_benefit / rate))
+                    if won <= 0:
+                        warning = "확정 혜택이 0원이라 금액을 역계산하지 않았습니다."
+                    else:
+                        target.krw_amount = won
+                        # A charge derived this way is a hand-entered value too,
+                        # so a rate refresh must not overwrite it.
+                        target.exchange_rate_source = exchange.SOURCE_MANUAL
+                        if target.amount and target.amount > 0:
+                            markup = target.fx_markup_pct or 0.0
+                            target.exchange_rate = round(
+                                won / (target.amount * (1 + markup / 100)), 4
+                            )
+                            target.krw_base_amount = float(
+                                round(target.amount * target.exchange_rate)
+                            )
+
         owner.store.set_transactions(owner_slug, transactions)
 
         touched = {owner.store}
@@ -1429,7 +1576,75 @@ class CardBenefitRuntime(CardLookup):
         self.async_recompute()
         for store in touched:
             store.async_save()
-        return True
+
+        if wants_benefit:
+            notes.update(
+                {
+                    "confirmed_benefit": target.confirmed_benefit,
+                    "benefit_confirmed": target.confirmed_benefit is not None,
+                    "applied_rate": rate,
+                    "benefit": self._applied_benefit(slug, target.id),
+                    "krw_amount": target.krw_amount,
+                    "exchange_rate": target.exchange_rate,
+                }
+            )
+            if warning is not None:
+                notes["warning"] = warning
+        return {"updated": True, **notes}
+
+    def _predicted_benefit(
+        self, profile: CardProfile, transaction: Transaction
+    ) -> float | None:
+        """Return the discount the engine estimates for one transaction.
+
+        The transaction's own confirmation is ignored, so the prediction is
+        the rate-based amount of its current charge. ``None`` means the
+        purchase earns nothing (no area, no limit left), which is different
+        from a predicted zero once the caps are applied.
+        """
+        ledger = self._group_ledger(profile)
+        edited = {transaction.id: transaction}
+        ledger = [edited.get(item.id, item) for item in ledger]
+        if not any(item.id == transaction.id for item in ledger):
+            ledger.append(transaction)
+        state = engine.evaluate(
+            profile,
+            ledger,
+            dt_util.utcnow(),
+            group_transactions=(
+                ledger if len(self.group_members(profile)) > 1 else None
+            ),
+            manual_usage=self._group_usage(profile),
+            manual_benefit=self._group_benefit(profile),
+        )
+        entry = next(
+            (
+                item
+                for item in state.discounts
+                if item.get("transaction_id") == transaction.id
+            ),
+            None,
+        )
+        if entry is not None:
+            return float(entry["discount"])
+        # No entry means the purchase earns nothing right now: no matching
+        # area, no limit left, or a zero-rate area.
+        return None
+
+    def _applied_benefit(self, slug: str, transaction_id: str) -> float:
+        """Return the discount the current state applies to one transaction."""
+        state = self.state(slug)
+        if state is None:
+            return 0.0
+        entry = next(
+            (
+                item
+                for item in state.discounts
+                if item.get("transaction_id") == transaction_id
+            ),
+            None,
+        )
+        return 0.0 if entry is None else float(entry["discount"])
 
     def _apply_category_to_group(
         self, slug: str, merchant: str, chosen: tuple[str, ...]
@@ -1491,6 +1706,40 @@ class CardBenefitRuntime(CardLookup):
                 return True
         return False
 
+    def _group_ledger(self, profile: CardProfile) -> list[Transaction]:
+        """Return the stored transactions of every card of a group.
+
+        The group is evaluated once for the card whose rules represent it, so
+        its own hub's ledger is not enough: a family card of another hub may
+        hold the transactions that consumed the shared limit.
+        """
+        ledger: list[Transaction] = []
+        for member in self.group_members(profile):
+            ledger.extend(self.ledger(member))
+        return ledger
+
+    def _transaction_rate_info(
+        self, slug: str, transaction: Transaction
+    ) -> dict[str, Any] | None:
+        """Return the area and rate the engine applies to one transaction."""
+        profile = self.profile_for(self.primary_slug(slug)) or self.profile_for(slug)
+        if profile is None:
+            return None
+        ledger = self._group_ledger(profile)
+        # The engine leaves the transaction itself out of the baseline, so the
+        # stored copy of an edited row does not matter here.
+        if not any(item.id == transaction.id for item in ledger):
+            ledger.append(transaction)
+        return engine.transaction_rate(
+            profile,
+            ledger,
+            transaction,
+            dt_util.utcnow(),
+            group_transactions=ledger if len(self.group_members(profile)) > 1 else None,
+            manual_usage=self._group_usage(profile),
+            manual_benefit=self._group_benefit(profile),
+        )
+
     async def async_adjust_spend(
         self, slug: str, amount: float, month: str | None = None, reason: str | None = None
     ) -> Transaction:
@@ -1530,6 +1779,51 @@ class CardBenefitRuntime(CardLookup):
         self.async_recompute()
         store.async_save()
         return transaction
+
+    async def async_reset_spend_adjustment(
+        self, slug: str, month: str | None = None
+    ) -> int:
+        """Remove the previous-month spend corrections of one month.
+
+        A correction is a ledger row tagged ``adjustment``, so clearing them
+        is the undo of ``async_adjust_spend``: the previous-month spend goes
+        back to what the notifications themselves add up to. ``month`` is
+        ``YYYY-MM`` and defaults to the previous month, like the correction
+        itself. Returns how many rows were removed.
+        """
+        profile = self.profile_for(self.primary_slug(slug)) or self.profile_for(slug)
+        if profile is None:
+            raise HomeAssistantError(f"Unknown card: {slug}")
+        tz = profile.timezone or dt_util.DEFAULT_TIME_ZONE
+        start = _parse_month(month) if month else None
+        if start is None:
+            start = periods.previous_month_bounds(dt_util.utcnow(), tz)[0]
+        target_month = periods.month_key(start)
+
+        removed = 0
+        touched: set[CardBenefitStore] = set()
+        for member in self.group_members(profile):
+            store = self.store_for(member)
+            items = store.transactions(member)
+            kept = [
+                item
+                for item in items
+                if not (
+                    "adjustment" in item.tags
+                    and periods.month_key(periods.local_date(item.occurred_at, tz))
+                    == target_month
+                )
+            ]
+            if len(kept) == len(items):
+                continue
+            removed += len(items) - len(kept)
+            store.set_transactions(member, kept)
+            touched.add(store)
+
+        self.async_recompute()
+        for store in touched:
+            store.async_save()
+        return removed
 
     def async_quote(self, slug: str, amount: float, merchant: str, **kwargs: Any) -> dict[str, Any]:
         """Quote a hypothetical purchase against the current limits.
@@ -1664,6 +1958,8 @@ def _async_setup_websocket(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, _ws_overview)
     websocket_api.async_register_command(hass, _ws_transactions)
     websocket_api.async_register_command(hass, _ws_update_transaction)
+    websocket_api.async_register_command(hass, _ws_set_service_benefit)
+    websocket_api.async_register_command(hass, _ws_reset_spend_adjustment)
     websocket_api.async_register_command(hass, _ws_parse_message)
     websocket_api.async_register_command(hass, _ws_preview_message)
     websocket_api.async_register_command(hass, _ws_add_transaction)
@@ -1957,6 +2253,12 @@ async def _ws_transactions(
         data["benefit_base"] = (
             float(benefit.get("eligible", 0.0)) if benefit else 0.0
         )
+        # A confirmed benefit is the card's real amount; without one the row
+        # still shows the estimate and the rate that produced it, so the panel
+        # can turn a charge into a benefit and back.
+        data["confirmed_benefit"] = transaction.confirmed_benefit
+        data["benefit_confirmed"] = transaction.confirmed_benefit is not None
+        data["applied_rate"] = float(benefit.get("rate", 0.0)) if benefit else 0.0
         if benefit:
             data["benefit_area"] = benefit.get("area")
             data["benefit_area_name"] = benefit.get("area_name")
@@ -2097,6 +2399,10 @@ async def _ws_update_rules(
         vol.Optional("categories"): vol.All(cv.ensure_list, [cv.string]),
         vol.Optional("amount"): vol.Coerce(float),
         vol.Optional("krw_amount"): vol.Coerce(float),
+        vol.Optional("confirmed_benefit"): vol.Any(None, vol.Coerce(float)),
+        vol.Optional("recalculate_krw"): cv.boolean,
+        vol.Optional("confirm_benefit_from_krw"): cv.boolean,
+        vol.Optional("reset_benefit_confirmation"): cv.boolean,
     }
 )
 @websocket_api.async_response
@@ -2119,6 +2425,10 @@ async def _ws_update_transaction(
             categories=msg.get("categories"),
             amount=msg.get("amount"),
             krw_amount=msg.get("krw_amount"),
+            confirmed_benefit=msg.get("confirmed_benefit", _UNSET),
+            recalculate_krw=bool(msg.get("recalculate_krw")),
+            confirm_benefit_from_krw=bool(msg.get("confirm_benefit_from_krw")),
+            reset_benefit_confirmation=bool(msg.get("reset_benefit_confirmation")),
         )
     except HomeAssistantError as err:
         connection.send_error(msg["id"], "invalid_transaction", str(err))
@@ -2126,7 +2436,70 @@ async def _ws_update_transaction(
     if not updated:
         connection.send_error(msg["id"], "not_found", "Transaction not found")
         return
-    connection.send_result(msg["id"], {"updated": True})
+    connection.send_result(msg["id"], updated)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "card_benefit/set_service_benefit",
+        vol.Required("card"): cv.string,
+        vol.Required("service"): cv.string,
+        vol.Optional("amount"): vol.Coerce(float),
+        vol.Optional("reset"): cv.boolean,
+    }
+)
+@websocket_api.async_response
+async def _ws_set_service_benefit(
+    hass: HomeAssistant, connection, msg: dict[str, Any]
+) -> None:
+    """Correct or clear the benefit offset of one service from the panel."""
+    try:
+        runtime = _resolve(hass, msg["card"])
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+        return
+
+    try:
+        result = await runtime.async_set_service_benefit_offset(
+            msg["card"],
+            msg["service"],
+            msg.get("amount"),
+            reset=bool(msg.get("reset")),
+        )
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "invalid_benefit", str(err))
+        return
+    connection.send_result(msg["id"], result)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "card_benefit/reset_spend_adjustment",
+        vol.Required("card"): cv.string,
+        vol.Optional("month"): cv.string,
+    }
+)
+@websocket_api.async_response
+async def _ws_reset_spend_adjustment(
+    hass: HomeAssistant, connection, msg: dict[str, Any]
+) -> None:
+    """Clear the previous-month spend corrections of a card or group."""
+    try:
+        runtime = _resolve(hass, msg["card"])
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+        return
+
+    try:
+        removed = await runtime.async_reset_spend_adjustment(
+            msg["card"], msg.get("month")
+        )
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "invalid_month", str(err))
+        return
+    connection.send_result(
+        msg["id"], {"removed": removed, "cleared": removed > 0}
+    )
 
 
 def _msg_datetime(value: Any) -> datetime | None:
@@ -2514,6 +2887,14 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             channel=call.data.get("channel"),
             tags=call.data.get("tags"),
             categories=call.data.get("categories"),
+            confirmed_benefit=call.data.get("confirmed_benefit", _UNSET),
+            recalculate_krw=bool(call.data.get("recalculate_krw")),
+            confirm_benefit_from_krw=bool(
+                call.data.get("confirm_benefit_from_krw")
+            ),
+            reset_benefit_confirmation=bool(
+                call.data.get("reset_benefit_confirmation")
+            ),
         ):
             raise HomeAssistantError("Transaction not found")
 
