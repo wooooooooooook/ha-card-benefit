@@ -296,6 +296,38 @@ def _skip_reason(transaction: Transaction) -> str | None:
     return None
 
 
+def _area_fits(
+    area: Area,
+    transaction: Transaction,
+    local: datetime,
+    values: tuple[str, ...],
+    *,
+    merchant: bool = True,
+) -> bool:
+    """Return True when an area covers the purchase.
+
+    ``merchant=False`` leaves the area's allowed-merchant list out, which is how
+    a purchase that fits an area in every other way is recognised as a store the
+    area does not pay for.
+    """
+    if categories.OVERSEAS in values and categories.OVERSEAS not in area.categories:
+        return False
+    if area.categories and not (area.categories & set(values)):
+        return False
+    if area.channels and transaction.channel not in area.channels:
+        return False
+    if not area.time_allowed(local.time()):
+        return False
+    if not area.weekday_allowed(local.weekday()):
+        return False
+    if any(
+        keyword.casefold() in transaction.merchant.casefold()
+        for keyword in area.exclude_keywords
+    ):
+        return False
+    return not merchant or area.merchant_allowed(transaction.merchant)
+
+
 def _match_area(
     profile: CardProfile,
     transaction: Transaction,
@@ -313,32 +345,40 @@ def _match_area(
     evening, instead of the cafe 10% during the day and nothing at night.
     """
     best: tuple[Service, Area] | None = None
-    channel = transaction.channel
     if values is None:
         values = effective_categories(profile, transaction)
-    overseas = categories.OVERSEAS in values
 
     for service in profile.services:
         for area in service.areas:
-            if overseas and categories.OVERSEAS not in area.categories:
-                continue
-            if area.categories and not (area.categories & set(values)):
-                continue
-            if area.channels and channel not in area.channels:
-                continue
-            if not area.time_allowed(local.time()):
-                continue
-            if not area.weekday_allowed(local.weekday()):
-                continue
-            if any(
-                keyword.casefold() in transaction.merchant.casefold()
-                for keyword in area.exclude_keywords
-            ):
+            if not _area_fits(area, transaction, local, values):
                 continue
             if best is None or area.priority > best[1].priority:
                 best = (service, area)
 
     return best
+
+
+def _unlisted_area(
+    profile: CardProfile,
+    transaction: Transaction,
+    local: datetime,
+    values: tuple[str, ...] | None = None,
+) -> Area | None:
+    """Return the area a purchase fits except for its allowed-merchant list.
+
+    The Time Plan cafe pays only at the six chains the table names, so a shop
+    classified as ``cafe`` by hand earns nothing there. Naming that area in the
+    skip reason explains the zero to the owner instead of a bare 영역 미매칭.
+    """
+    if values is None:
+        values = effective_categories(profile, transaction)
+    for service in profile.services:
+        for area in service.areas:
+            if not area.merchants:
+                continue
+            if _area_fits(area, transaction, local, values, merchant=False):
+                return area
+    return None
 
 
 def previous_month_spend(
@@ -600,11 +640,19 @@ def evaluate(
         values = effective_categories(profile, transaction)
         matched = _match_area(profile, transaction, local, values)
         if matched is None:
+            # A store the area's allowed list does not name is reported by the
+            # area, so the owner can tell "not one of the six cafes" apart from
+            # an unclassified merchant.
+            unlisted = _unlisted_area(profile, transaction, local, values)
             skipped.append(
                 {
                     "id": transaction.id,
                     "merchant": transaction.merchant,
-                    "reason": "영역 미매칭",
+                    "reason": (
+                        f"{unlisted.name} 지정 가맹점 아님"
+                        if unlisted is not None
+                        else "영역 미매칭"
+                    ),
                 }
             )
             continue
@@ -907,7 +955,14 @@ def quote(
         return result
 
     if matched is None:
-        result["reason"] = "영역 미매칭 또는 할인 제외"
+        unlisted = (
+            None if local is None else _unlisted_area(profile, candidate, local, values)
+        )
+        result["reason"] = (
+            f"{unlisted.name} 지정 가맹점 아님"
+            if unlisted is not None
+            else "영역 미매칭 또는 할인 제외"
+        )
         return result
 
     service, area = matched

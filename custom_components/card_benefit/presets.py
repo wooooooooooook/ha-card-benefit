@@ -191,6 +191,36 @@ TIERS: list[dict[str, Any]] = [
     },
 ]
 
+# The Time Plan cafe pays at the six chains of the official table, and only
+# there. The list is the area's own condition instead of the category
+# dictionary: the owner can classify any shop as ``cafe`` by hand (or add a
+# merchant to the dictionary), and without this list that choice would claim a
+# 10% discount the card never pays. English and smart order spellings are kept
+# next to the Korean names because an approval message carries whatever the
+# store registered. A bare ``MEGA`` is left out on purpose: it would also match
+# 메가박스 and 메가마트.
+CAFE_MERCHANTS: list[str] = [
+    "스타벅스",
+    "STARBUCKS",
+    "투썸",
+    "TWOSOME",
+    "폴바셋",
+    "PAUL BASSETT",
+    "PAULBASSETT",
+    "커피빈",
+    "COFFEE BEAN",
+    "COFFEEBEAN",
+    "메가MGC",
+    "메가커피",
+    "메가엠지씨",
+    "MEGA MGC",
+    "MEGAMGC",
+    "MEGA COFFEE",
+    "MEGACOFFEE",
+    "이디야",
+    "EDIYA",
+]
+
 SERVICES: list[dict[str, Any]] = [
     {
         "id": "time_plan",
@@ -200,6 +230,7 @@ SERVICES: list[dict[str, Any]] = [
                 "id": "cafe",
                 "name": "카페",
                 "categories": ["cafe"],
+                "merchants": list(CAFE_MERCHANTS),
                 "rate": 0.10,
                 "per_txn_cap": 10_000,
                 "daily_count": 1,
@@ -490,12 +521,54 @@ def _preset_split(service_id: str, legacy: frozenset[str]) -> list[dict[str, Any
     return []
 
 
+# Areas that began paying only at a list of stores after they shipped. A card
+# keeps the rules it was created with, so without this migration an existing
+# card would keep claiming the cafe 10% at any shop classified as ``cafe``.
+LEGACY_UNLISTED_AREAS: dict[tuple[str, str], frozenset[str]] = {
+    ("time_plan", "cafe"): frozenset({"cafe"}),
+}
+
+
+def _preset_area(service_id: str, area_id: str) -> dict[str, Any] | None:
+    """Return the preset area with the given id."""
+    for service in SERVICES:
+        if service.get("id") != service_id:
+            continue
+        for area in service.get("areas", ()):
+            if area.get("id") == area_id:
+                return area
+    return None
+
+
+def _with_preset_merchants(
+    service_id: str, area_id: str, area: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Return the stored area with the preset's allowed merchants filled in.
+
+    Only an area that still has a shipped shape (same id, same exact category
+    group) and no list of its own is touched; an area the owner edited another
+    way, or one that already carries ``merchants`` (even an empty list, which
+    means "any merchant"), keeps what it has.
+    """
+    legacy = LEGACY_UNLISTED_AREAS.get((service_id, area_id))
+    if legacy is None or "merchants" in area:
+        return None
+    if frozenset(map(str, area.get("categories") or ())) != legacy:
+        return None
+    preset = _preset_area(service_id, area_id) or {}
+    merchants = preset.get("merchants")
+    if not merchants:
+        return None
+    return {**area, "merchants": copy.deepcopy(list(merchants))}
+
+
 def migrate_services(services: Any) -> Any:
-    """Return the stored services with the merged legacy areas split up.
+    """Return the stored services with the legacy area shapes brought current.
 
     A merged area is recognised by its id and by the exact category group the
-    preset used to ship, so an area the owner built or edited differently is
-    left alone.
+    preset used to ship, and an area that gained an allowed-merchant list later
+    by its id, the shipped categories and the missing list, so an area the owner
+    built or edited differently is left alone.
     """
     if not isinstance(services, list):
         return services
@@ -513,9 +586,8 @@ def migrate_services(services: Any) -> Any:
         changed = False
         for area in areas:
             if isinstance(area, dict):
-                legacy = LEGACY_MERGED_AREAS.get(
-                    (service_id, str(area.get("id", "")))
-                )
+                area_id = str(area.get("id", ""))
+                legacy = LEGACY_MERGED_AREAS.get((service_id, area_id))
                 if legacy is not None and frozenset(
                     map(str, area.get("categories") or ())
                 ) == legacy:
@@ -525,6 +597,12 @@ def migrate_services(services: Any) -> Any:
                         changed = True
                         migrated = True
                         continue
+                listed = _with_preset_merchants(service_id, area_id, area)
+                if listed is not None:
+                    new_areas.append(listed)
+                    changed = True
+                    migrated = True
+                    continue
             new_areas.append(area)
 
         result.append({**service, "areas": new_areas} if changed else service)
@@ -533,7 +611,7 @@ def migrate_services(services: Any) -> Any:
 
 
 def migrate_data(data: dict[str, Any]) -> dict[str, Any]:
-    """Return card data whose stored services are migrated to split areas."""
+    """Return card data whose stored services are brought to the preset shape."""
     services = data.get("services")
     migrated = migrate_services(services)
     if migrated is services:

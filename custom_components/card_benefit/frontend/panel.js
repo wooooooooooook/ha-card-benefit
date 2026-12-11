@@ -2660,6 +2660,9 @@ class CardBenefitPanel extends HTMLElement {
               <label class="wide">제외 문구 (쉼표 구분)<input type="text" value="${escapeHtml(
                 (area.exclude_keywords || []).join(", ")
               )}" data-kind="area" data-s="${s}" data-a="${a}" data-field="exclude_keywords"></label>
+              <label class="wide">대상 가맹점 (쉼표 구분, 비우면 카테고리 전체)<input type="text" value="${escapeHtml(
+                (area.merchants || []).join(", ")
+              )}" data-kind="area" data-s="${s}" data-a="${a}" data-field="merchants"></label>
               <div class="group-label">적용 조건</div>
               <div class="checks"><span>카테고리</span>${categoryChecks}</div>
               <div class="checks"><span>채널</span>${channelChecks}</div>
@@ -3065,6 +3068,7 @@ class CardBenefitPanel extends HTMLElement {
             `[data-kind="area-weekday"]${attrs}:checked`
           ).map(Number),
           exclude_keywords: list(field("area", attrs, "exclude_keywords")),
+          merchants: list(field("area", attrs, "merchants")),
         };
         for (const key of [
           "fixed_amount",
@@ -3085,6 +3089,7 @@ class CardBenefitPanel extends HTMLElement {
         if (!next.categories.length) delete next.categories;
         if (!next.channels.length) delete next.channels;
         if (!next.weekdays.length) delete next.weekdays;
+        if (!next.merchants.length) delete next.merchants;
         return next;
       }),
     }));

@@ -55,6 +55,11 @@ def _area(data: Mapping[str, Any]) -> Area:
     """Build a benefit area from stored data."""
     weekdays = data.get("weekdays")
     channels = data.get("channels")
+    merchants = data.get("merchants") or ()
+    if isinstance(merchants, str):
+        # The JSON editor is typed by hand, so a comma separated string is read
+        # the same way the panel reads the other keyword fields.
+        merchants = merchants.split(",")
     return Area(
         id=str(data.get("id", "")),
         name=str(data.get("name", data.get("id", ""))),
@@ -80,6 +85,9 @@ def _area(data: Mapping[str, Any]) -> Area:
         channels=frozenset(str(item) for item in channels) if channels else None,
         categories=frozenset(str(item) for item in data.get("categories", ())),
         exclude_keywords=tuple(str(item) for item in data.get("exclude_keywords", ())),
+        merchants=tuple(
+            str(item).strip() for item in merchants if str(item).strip()
+        ),
         priority=int(data.get("priority", 0) or 0),
     )
 

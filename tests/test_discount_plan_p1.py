@@ -163,7 +163,13 @@ def test_a_domestic_starbucks_keeps_the_cafe_area():
 
 
 def test_a_merchant_classified_by_hand_keeps_its_area():
-    """A merchant the owner classified is not forced into the overseas area."""
+    """A merchant the owner classified is not forced into the overseas area.
+
+    The owner's choice still wins over the automatic overseas classification,
+    so this charge is not settled by 해외 5%. It earns nothing either: the cafe
+    area pays only at the six chains the table names, and this shop classified
+    as cafe by hand is not one of them.
+    """
     profile = make_profile(category_overrides={"cafe": ["WWW.ALIEXP"]})
     state = engine.evaluate(
         profile,
@@ -190,7 +196,9 @@ def test_a_merchant_classified_by_hand_keeps_its_area():
         NOW,
     )
 
-    assert state.discounts[0]["area"] == "cafe"
+    assert state.discounts == []
+    assert state.services["daily_plan"].areas["overseas"].discount == 0
+    assert {item["reason"] for item in state.skipped} == {"카페 지정 가맹점 아님"}
 
 
 # --- 3. Plan Day leaves the overseas area out -----------------------------
