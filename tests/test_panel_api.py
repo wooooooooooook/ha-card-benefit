@@ -157,6 +157,73 @@ async def test_manual_transaction_is_stored_recalculated_and_learned():
 
 
 @pytest.mark.asyncio
+async def test_manual_transaction_stores_utc_input_in_the_card_timezone():
+    """A UTC instant from the panel is saved as card time (+09:00)."""
+    _hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    slug = "shinhan_0330"
+
+    transaction = await runtime.async_add_manual_transaction(
+        slug,
+        amount=10_300,
+        merchant="맥도날드",
+        occurred_at=datetime(2026, 12, 17, 2, 48, tzinfo=UTC),
+    )
+
+    expected = datetime(2026, 12, 17, 11, 48, tzinfo=KST)
+    assert transaction.occurred_at == expected
+    assert transaction.occurred_at.isoformat() == "2026-12-17T11:48:00+09:00"
+    stored = runtime.store.data["cards"][slug]["transactions"][0]
+    assert stored["occurred_at"] == "2026-12-17T11:48:00+09:00"
+    assert runtime.ledger(slug)[0].occurred_at == expected
+
+
+@pytest.mark.asyncio
+async def test_manual_transaction_reads_a_naive_time_in_the_card_timezone():
+    """A naive time is taken as card wall-clock time, not UTC."""
+    _hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+
+    transaction = await runtime.async_add_manual_transaction(
+        "shinhan_0330",
+        amount=10_300,
+        merchant="맥도날드",
+        occurred_at=datetime(2026, 12, 17, 11, 48),
+    )
+
+    assert transaction.occurred_at == datetime(2026, 12, 17, 11, 48, tzinfo=KST)
+    assert transaction.occurred_at.isoformat() == "2026-12-17T11:48:00+09:00"
+
+
+@pytest.mark.asyncio
+async def test_update_transaction_normalizes_a_utc_time_to_the_card_timezone():
+    """The edit command also stores an occurred_at in card time."""
+    hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))
+    slug = "shinhan_0330"
+    transaction = await runtime.async_add_manual_transaction(
+        slug,
+        amount=24_720,
+        merchant="쿠팡",
+        occurred_at=moment(12, 9),
+    )
+    connection = Connection()
+
+    await _ws_update_transaction(
+        hass,
+        connection,
+        {
+            "id": 51,
+            "card": slug,
+            "transaction_id": transaction.id,
+            "at": "2026-12-12T04:38:00+00:00",
+        },
+    )
+
+    assert connection.errors == []
+    assert connection.results[0][1]["occurred_at"] == "2026-12-12T13:38:00+09:00"
+    stored = next(item for item in runtime.ledger(slug) if item.id == transaction.id)
+    assert stored.occurred_at == datetime(2026, 12, 12, 13, 38, tzinfo=KST)
+
+
+@pytest.mark.asyncio
 async def test_manual_transaction_without_categories_uses_the_merchant_dictionary():
     """Leaving the category empty classifies the merchant automatically."""
     _hass, runtime = await setup_hub(("shinhan_0330", "내 카드"))

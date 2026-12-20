@@ -107,16 +107,22 @@ class CardBenefitStore:
                 except ValueError:
                     pass
                 else:
-                    # Older versions attached the UTC notification offset to
-                    # the Korean wall-clock time in the message. Keep that
-                    # wall time and read it as KST instead.
                     if (
                         moment.tzinfo is not None
                         and moment.utcoffset() == timedelta(0)
                     ):
-                        data["occurred_at"] = moment.replace(
-                            tzinfo=KST
-                        ).isoformat()
+                        if data.get("manual"):
+                            # A manual row's UTC value is a real instant sent
+                            # by the panel, so convert it to card time instead
+                            # of relabelling the wall clock.
+                            data["occurred_at"] = moment.astimezone(KST).isoformat()
+                        else:
+                            # Older versions attached the UTC notification
+                            # offset to the Korean wall-clock time in the
+                            # message. Keep that wall time and read it as KST.
+                            data["occurred_at"] = moment.replace(
+                                tzinfo=KST
+                            ).isoformat()
 
             try:
                 transactions.append(Transaction.from_dict(data))
