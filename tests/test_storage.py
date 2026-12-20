@@ -76,6 +76,22 @@ async def test_legacy_utc_time_is_read_as_kst(hass: HomeAssistant):
     assert restored[0].occurred_at == datetime(2026, 12, 3, 16, 28, tzinfo=KST)
 
 
+async def test_legacy_manual_utc_time_keeps_the_instant(hass: HomeAssistant):
+    """A manual row saved in UTC keeps the real time in KST."""
+    store = CardBenefitStore(hass, "legacy_manual_time")
+    raw = _sample().to_dict()
+    raw["manual"] = True
+    raw["occurred_at"] = "2026-12-17T02:48:00+00:00"
+    store.data["cards"] = {
+        "shinhan_0330": {"transactions": [raw]},
+    }
+
+    restored = store.transactions("shinhan_0330")
+    assert len(restored) == 1
+    assert restored[0].occurred_at == datetime(2026, 12, 17, 11, 48, tzinfo=KST)
+    assert restored[0].occurred_at.isoformat() == "2026-12-17T11:48:00+09:00"
+
+
 async def test_usage_roundtrip(hass: HomeAssistant):
     """Manual service usage offsets survive a reload."""
     store = CardBenefitStore(hass, "usage_entry")

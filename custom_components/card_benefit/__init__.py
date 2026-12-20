@@ -105,6 +105,7 @@ UPDATE_TRANSACTION_SCHEMA = CARD_SCHEMA.extend(
         vol.Required("transaction_id"): cv.string,
         vol.Optional("amount"): vol.Coerce(float),
         vol.Optional("krw_amount"): vol.Coerce(float),
+        vol.Optional("at"): cv.datetime,
         vol.Optional("channel"): vol.In(CHANNELS),
         vol.Optional("tags"): vol.All(cv.ensure_list, [cv.string]),
         vol.Optional("categories"): vol.All(cv.ensure_list, [cv.string]),
@@ -1293,9 +1294,14 @@ class CardBenefitRuntime(CardLookup):
         if amount <= 0:
             raise HomeAssistantError("Amount must be greater than zero")
 
+        tz = profile.timezone or dt_util.DEFAULT_TIME_ZONE
         at = occurred_at or dt_util.utcnow()
         if at.tzinfo is None:
-            at = at.replace(tzinfo=profile.timezone or dt_util.DEFAULT_TIME_ZONE)
+            at = at.replace(tzinfo=tz)
+        else:
+            # The panel sends the chosen wall-clock time as a UTC instant.
+            # Store it in the card timezone so storage never holds a UTC row.
+            at = at.astimezone(tz)
 
         if category_ids is None:
             chosen = categories.resolve(name, profile.category_overrides)
@@ -1407,6 +1413,7 @@ class CardBenefitRuntime(CardLookup):
         categories: Iterable[str] | None = None,
         amount: float | None = None,
         krw_amount: float | None = None,
+        occurred_at: datetime | None = None,
         confirmed_benefit: float | None | object = _UNSET,
         recalculate_krw: bool = False,
         confirm_benefit_from_krw: bool = False,
@@ -1441,6 +1448,15 @@ class CardBenefitRuntime(CardLookup):
         )
         if target is None:
             return False
+
+        profile = self.profile_for(self.primary_slug(slug)) or self.profile_for(slug)
+        if occurred_at is not None:
+            tz = profile.timezone or dt_util.DEFAULT_TIME_ZONE
+            if occurred_at.tzinfo is None:
+                occurred_at = occurred_at.replace(tzinfo=tz)
+            else:
+                occurred_at = occurred_at.astimezone(tz)
+            target.occurred_at = occurred_at
 
         if amount is not None:
             value = float(amount)
@@ -1499,8 +1515,9 @@ class CardBenefitRuntime(CardLookup):
                     continue
                 other.categories = chosen
 
-        profile = self.profile_for(self.primary_slug(slug)) or self.profile_for(slug)
         notes: dict[str, Any] = {}
+        if occurred_at is not None:
+            notes["occurred_at"] = target.occurred_at.isoformat()
         warning: str | None = None
         rate_info: dict[str, Any] | None = None
         wants_benefit = (
@@ -1835,9 +1852,12 @@ class CardBenefitRuntime(CardLookup):
         if profile is None:
             raise HomeAssistantError(f"Unknown card: {slug}")
         channel = kwargs.get("channel")
+        tz = profile.timezone or dt_util.DEFAULT_TIME_ZONE
         at = kwargs.get("at") or dt_util.utcnow()
         if at.tzinfo is None:
-            at = at.replace(tzinfo=dt_util.UTC)
+            at = at.replace(tzinfo=tz)
+        else:
+            at = at.astimezone(tz)
 
         currency = str(kwargs.get("currency") or "KRW").strip().upper() or "KRW"
         foreign = bool(kwargs.get("foreign")) or currency != "KRW"
@@ -2399,6 +2419,7 @@ async def _ws_update_rules(
         vol.Optional("categories"): vol.All(cv.ensure_list, [cv.string]),
         vol.Optional("amount"): vol.Coerce(float),
         vol.Optional("krw_amount"): vol.Coerce(float),
+        vol.Optional("at"): cv.string,
         vol.Optional("confirmed_benefit"): vol.Any(None, vol.Coerce(float)),
         vol.Optional("recalculate_krw"): cv.boolean,
         vol.Optional("confirm_benefit_from_krw"): cv.boolean,
@@ -2425,6 +2446,7 @@ async def _ws_update_transaction(
             categories=msg.get("categories"),
             amount=msg.get("amount"),
             krw_amount=msg.get("krw_amount"),
+            occurred_at=_msg_datetime(msg.get("at")),
             confirmed_benefit=msg.get("confirmed_benefit", _UNSET),
             recalculate_krw=bool(msg.get("recalculate_krw")),
             confirm_benefit_from_krw=bool(msg.get("confirm_benefit_from_krw")),
@@ -2884,6 +2906,7 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             call.data["transaction_id"],
             amount=call.data.get("amount"),
             krw_amount=call.data.get("krw_amount"),
+            occurred_at=call.data.get("at"),
             channel=call.data.get("channel"),
             tags=call.data.get("tags"),
             categories=call.data.get("categories"),
